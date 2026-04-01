@@ -58,6 +58,7 @@ class OpenAI_Speech_Request(BaseModel):
     response_format: Optional[str] = "mp3"
     speed: Optional[float] = 1.0
     instructions: Optional[str] = None
+    api_key: Optional[str] = None
 
 @app.get("/tts/speakers")
 def speakers(request: Request):
@@ -144,6 +145,9 @@ def openai_speech(request: OpenAI_Speech_Request):
     
     if request.instructions:
         logger.warning(f"Instructions not supported by Silero, ignoring: {request.instructions}")
+    
+    if request.api_key:
+        logger.warning(f"API key not required for local Silero server, ignoring")
     
     # Clean ellipses
     text = request.input.replace("*","")
