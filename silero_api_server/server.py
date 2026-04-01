@@ -123,7 +123,8 @@ AUDIO_MIME_TYPES = {
     "aac": "audio/aac",
     "flac": "audio/flac",
     "wav": "audio/wav",
-    "pcm": "audio/pcm"  # Will be converted to wav with warning
+    "pcm": "audio/pcm",  # Will be converted to wav with warning
+    "ogg": "audio/ogg"   # OGG Opus for Telegram voice messages
 }
 
 @app.post("/v1/audio/speech")
@@ -189,6 +190,11 @@ def openai_speech(request: OpenAI_Speech_Request):
                 audio.export(output_path, format="aac")
             elif response_format == "flac":
                 audio.export(output_path, format="flac")
+            elif response_format == "ogg":
+                # OGG Opus for Telegram - requires specific parameters
+                # Mono, 24kHz, OPUS codec
+                audio = audio.set_channels(1).set_frame_rate(24000)
+                audio.export(output_path, format="ogg", codec="libopus", bitrate="128k")
             
             # Clean up original wav
             import os
