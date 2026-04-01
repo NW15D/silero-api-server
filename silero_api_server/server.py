@@ -57,6 +57,7 @@ class OpenAI_Speech_Request(BaseModel):
     voice: Optional[str] = "baya"
     response_format: Optional[str] = "mp3"
     speed: Optional[float] = 1.0
+    instructions: Optional[str] = None
 
 @app.get("/tts/speakers")
 def speakers(request: Request):
@@ -120,7 +121,8 @@ AUDIO_MIME_TYPES = {
     "opus": "audio/opus",
     "aac": "audio/aac",
     "flac": "audio/flac",
-    "wav": "audio/wav"
+    "wav": "audio/wav",
+    "pcm": "audio/pcm"  # Will be converted to wav with warning
 }
 
 @app.post("/v1/audio/speech")
@@ -133,6 +135,16 @@ def openai_speech(request: OpenAI_Speech_Request):
             detail=f"Voice '{voice}' not supported. Use one of: {', '.join(SUPPORTED_VOICES)}"
         )
     
+    # Log ignored parameters for OpenAI compatibility
+    if request.model and request.model not in ["tts-1", "tts-1-hd"]:
+        logger.warning(f"Model '{request.model}' not supported by Silero, using default")
+    
+    if request.speed and request.speed != 1.0:
+        logger.warning(f"Speed adjustment not supported by Silero, ignoring speed={request.speed}")
+    
+    if request.instructions:
+        logger.warning(f"Instructions not supported by Silero, ignoring: {request.instructions}")
+    
     # Clean ellipses
     text = request.input.replace("*","")
     
@@ -140,17 +152,23 @@ def openai_speech(request: OpenAI_Speech_Request):
     import re
     text = re.sub(r'<[^>]+>', '', text)
     
-    # Validate input length (prevent DoS)
-    if len(text) > 5000:
-        raise HTTPException(status_code=400, detail="Input text too long (max 5000 chars)")
+    # Validate input length (prevent DoS) - OpenAI limit is 4096
+    if len(text) > 4096:
+        raise HTTPException(status_code=400, detail="Input text too long (max 4096 characters)")
     
     try:
         audio_path = tts_service.generate(voice, text)
         
-        # Determine output format (default to wav if not supported)
-        response_format = request.response_format or "wav"
-        if response_format not in AUDIO_MIME_TYPES:
+        # Determine output format
+        response_format = request.response_format or "mp3"
+        
+        # Handle pcm format - convert to wav with warning
+        if response_format == "pcm":
+            logger.warning("PCM format not supported by Silero, returning WAV instead")
             response_format = "wav"
+        elif response_format not in AUDIO_MIME_TYPES:
+            logger.warning(f"Unknown format '{response_format}', using mp3")
+            response_format = "mp3"
         
         # Convert to requested format if not wav
         if response_format != "wav":
