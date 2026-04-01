@@ -74,7 +74,7 @@ The server provides an OpenAI-compatible speech endpoint at `/v1/audio/speech`.
 |-----------|------|-------------|-------|
 | `input` | string | Text to synthesize (max 4096 chars) | **Required** |
 | `voice` | string | Voice to use: `aidar`, `baya`, `kseniya`, `xenia` | Default: `baya` |
-| `response_format` | string | Output format: `mp3`, `opus`, `aac`, `flac`, `wav` | Default: `mp3` |
+| `response_format` | string | Output format: `mp3`, `opus`, `aac`, `flac`, `wav`, `ogg` | Default: `mp3` |
 | `model` | string | TTS model (e.g., `tts-1`) | Ignored with warning |
 | `speed` | float | Speech speed (0.25-4.0) | Ignored with warning |
 | `instructions` | string | Voice instructions | Ignored with warning |
@@ -117,6 +117,18 @@ curl -X POST http://localhost:8001/v1/audio/speech \
   --output output.wav
 ```
 
+### Generate OGG (Telegram voice message format)
+```bash
+curl -X POST http://localhost:8001/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": "Привет, мир!",
+    "voice": "baya",
+    "response_format": "ogg"
+  }' \
+  --output output.ogg
+```
+
 ### Full OpenAI-compatible request
 ```bash
 curl -X POST http://localhost:8001/v1/audio/speech \
@@ -136,3 +148,4 @@ curl -X POST http://localhost:8001/v1/audio/speech \
 - **Model selection**: Silero uses its own models. The `model` parameter is accepted but ignored with a warning.
 - **PCM format**: Not supported by Silero. Will return WAV with a warning.
 - **Instructions**: Not supported by Silero. Will be ignored with a warning.
+- **OGG format**: Optimized for Telegram voice messages (mono, 24kHz, OPUS codec).
