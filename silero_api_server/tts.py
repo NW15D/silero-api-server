@@ -67,6 +67,12 @@ class SileroTtsService:
         self.model.to(self.device)
 
     def generate(self, speaker, text, session=""):
+        import tempfile
+        
+        # Validate speaker
+        if speaker not in self.model.speakers:
+            raise ValueError(f"Speaker '{speaker}' not available. Available: {list(self.model.speakers)}")
+        
         # Apply morphology and transliteration for Russian and Ukrainian
         lang_code = None
         if "_ru" in self.current_model:
@@ -79,20 +85,28 @@ class SileroTtsService:
             text = apply_morphology(text, lang_code)
             logger.debug(f"Morphed text: {text}")
 
+        # Create temp file for output
+        temp_dir = tempfile.mkdtemp()
+        output_path = Path(temp_dir) / "output.wav"
+
         if len(text) > self.max_char_length:
             # Handle long text input
             text_chunks = self.split_text(text)
             combined_wav = AudioSegment.empty()
 
             for chunk in text_chunks:
-                audio_path = Path(self.model.save_wav(text=chunk,speaker=speaker,sample_rate=self.sample_rate))
+                chunk_path = Path(tempfile.mktemp(suffix=".wav"))
+                self.model.save_wav(text=chunk, speaker=speaker, sample_rate=self.sample_rate, save_path=str(chunk_path))
                 combined_wav += AudioSegment.silent(500) # Insert 500ms pause
-                combined_wav += AudioSegment.from_file(audio_path)
+                combined_wav += AudioSegment.from_file(chunk_path)
+                # Clean up chunk file
+                chunk_path.unlink()
 
-            combined_wav.export("test.wav", format="wav")
-            audio_path = Path("test.wav")
+            combined_wav.export(output_path, format="wav")
         else:
-            audio_path = Path(self.model.save_wav(text=text,speaker=speaker,sample_rate=self.sample_rate))
+            self.model.save_wav(text=text, speaker=speaker, sample_rate=self.sample_rate, save_path=str(output_path))
+            audio_path = output_path
+        
         if session:
             self.save_session_audio(audio_path, session, speaker)
         return audio_path

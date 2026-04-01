@@ -3,7 +3,7 @@ import pathlib
 import os
 from fastapi import FastAPI, Response, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
@@ -81,7 +81,7 @@ def generate(voice: Voice):
         return FileResponse(audio)
     except Exception as e:
         logger.error(e)
-        return HTTPException(500,f"{voice.speaker} generation failed: {e}")
+        raise HTTPException(status_code=500, detail=f"{voice.speaker} generation failed: {e}")
     
 @app.get("/tts/sample")
 def play_sample(speaker: str):
@@ -104,16 +104,99 @@ def get_models():
 
 @app.post("/tts/model")
 def set_model(model: ModelSelection):
-    tts_service.load_model(model.id)
-    return Response(status_code=200)
+    try:
+        tts_service.load_model(model.id)
+        return Response(status_code=200)
+    except Exception as e:
+        logger.error(e)
+        raise HTTPException(status_code=400, detail=f"Failed to load model: {e}")
+
+# Supported voices for OpenAI API
+SUPPORTED_VOICES = {"aidar", "baya", "kseniya", "xenia"}
+
+# MIME type mapping for audio formats
+AUDIO_MIME_TYPES = {
+    "mp3": "audio/mpeg",
+    "opus": "audio/opus",
+    "aac": "audio/aac",
+    "flac": "audio/flac",
+    "wav": "audio/wav"
+}
 
 @app.post("/v1/audio/speech")
 def openai_speech(request: OpenAI_Speech_Request):
+    # Validate voice
+    voice = request.voice or "baya"
+    if voice not in SUPPORTED_VOICES:
+        raise HTTPException(
+            status_code=400, 
+            detail=f"Voice '{voice}' not supported. Use one of: {', '.join(SUPPORTED_VOICES)}"
+        )
+    
     # Clean ellipses
     text = request.input.replace("*","")
+    
+    # Strip SSML tags if present
+    import re
+    text = re.sub(r'<[^>]+>', '', text)
+    
+    # Validate input length (prevent DoS)
+    if len(text) > 5000:
+        raise HTTPException(status_code=400, detail="Input text too long (max 5000 chars)")
+    
     try:
-        audio = tts_service.generate(request.voice, text)
-        return FileResponse(audio)
+        audio_path = tts_service.generate(voice, text)
+        
+        # Determine output format (default to wav if not supported)
+        response_format = request.response_format or "wav"
+        if response_format not in AUDIO_MIME_TYPES:
+            response_format = "wav"
+        
+        # Convert to requested format if not wav
+        if response_format != "wav":
+            from pydub import AudioSegment
+            audio = AudioSegment.from_wav(audio_path)
+            
+            # Export to requested format
+            output_path = audio_path.with_suffix(f".{response_format}")
+            if response_format == "mp3":
+                audio.export(output_path, format="mp3")
+            elif response_format == "opus":
+                audio.export(output_path, format="opus")
+            elif response_format == "aac":
+                audio.export(output_path, format="aac")
+            elif response_format == "flac":
+                audio.export(output_path, format="flac")
+            
+            # Clean up original wav
+            import os
+            os.remove(audio_path)
+            audio_path = output_path
+        
+        # Return with proper Content-Type and cleanup
+        mime_type = AUDIO_MIME_TYPES.get(response_format, "audio/wav")
+        
+        # Use generator to stream response and cleanup after
+        def file_generator():
+            try:
+                with open(audio_path, 'rb') as f:
+                    while chunk := f.read(8192):
+                        yield chunk
+            finally:
+                # Cleanup temp files after streaming
+                import shutil
+                temp_dir = audio_path.parent
+                try:
+                    shutil.rmtree(temp_dir)
+                except Exception as cleanup_error:
+                    logger.warning(f"Failed to cleanup temp dir {temp_dir}: {cleanup_error}")
+        
+        return StreamingResponse(
+            file_generator(),
+            media_type=mime_type,
+            headers={"Content-Disposition": f"attachment; filename=speech.{response_format}"}
+        )
+        
     except Exception as e:
         logger.error(e)
         raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
