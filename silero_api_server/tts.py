@@ -85,9 +85,8 @@ class SileroTtsService:
             text = apply_morphology(text, lang_code)
             logger.debug(f"Morphed text: {text}")
 
-        # Create temp file for output
+        # Create temp directory for output
         temp_dir = tempfile.mkdtemp()
-        output_path = Path(temp_dir) / "output.wav"
 
         if len(text) > self.max_char_length:
             # Handle long text input
@@ -95,21 +94,25 @@ class SileroTtsService:
             combined_wav = AudioSegment.empty()
 
             for chunk in text_chunks:
-                chunk_path = Path(tempfile.mktemp(suffix=".wav"))
-                self.model.save_wav(text=chunk, speaker=speaker, sample_rate=self.sample_rate, save_path=str(chunk_path))
+                # save_wav returns the path to the generated file
+                generated_path = self.model.save_wav(text=chunk, speaker=speaker, sample_rate=self.sample_rate)
                 combined_wav += AudioSegment.silent(500) # Insert 500ms pause
-                combined_wav += AudioSegment.from_file(chunk_path)
-                # Clean up chunk file
-                chunk_path.unlink()
+                combined_wav += AudioSegment.from_file(generated_path)
+                # Clean up generated file
+                Path(generated_path).unlink()
 
+            output_path = Path(temp_dir) / "output.wav"
             combined_wav.export(output_path, format="wav")
         else:
-            self.model.save_wav(text=text, speaker=speaker, sample_rate=self.sample_rate, save_path=str(output_path))
-            audio_path = output_path
+            # save_wav returns the path to the generated file
+            generated_path = self.model.save_wav(text=text, speaker=speaker, sample_rate=self.sample_rate)
+            output_path = Path(temp_dir) / "output.wav"
+            # Move to temp dir for cleanup
+            shutil.move(generated_path, output_path)
         
         if session:
-            self.save_session_audio(audio_path, session, speaker)
-        return audio_path
+            self.save_session_audio(output_path, session, speaker)
+        return output_path
 
     def split_text(self, text:str) -> list[str]:
         # Split text into chunks less than self.max_char_length
