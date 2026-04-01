@@ -67,12 +67,72 @@ A base implementation for a native Home Assistant TTS platform is provided in `h
 
 # OpenAI-Compatible API
 The server provides an OpenAI-compatible speech endpoint at `/v1/audio/speech`.
-Example:
+
+## Supported Parameters
+
+| Parameter | Type | Description | Notes |
+|-----------|------|-------------|-------|
+| `input` | string | Text to synthesize (max 4096 chars) | **Required** |
+| `voice` | string | Voice to use: `aidar`, `baya`, `kseniya`, `xenia` | Default: `baya` |
+| `response_format` | string | Output format: `mp3`, `opus`, `aac`, `flac`, `wav` | Default: `mp3` |
+| `model` | string | TTS model (e.g., `tts-1`) | Ignored with warning |
+| `speed` | float | Speech speed (0.25-4.0) | Ignored with warning |
+| `instructions` | string | Voice instructions | Ignored with warning |
+
+## Examples
+
+### Generate MP3 (default)
 ```bash
-curl http://localhost:8001/v1/audio/speech \
+curl -X POST http://localhost:8001/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": "Привет, мир! Это тестовое сообщение.",
+    "voice": "baya",
+    "response_format": "mp3"
+  }' \
+  --output output.mp3
+```
+
+### Generate Opus
+```bash
+curl -X POST http://localhost:8001/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": "Здравствуйте! Как дела?",
+    "voice": "kseniya",
+    "response_format": "opus"
+  }' \
+  --output output.opus
+```
+
+### Generate WAV (original Silero format)
+```bash
+curl -X POST http://localhost:8001/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{
     "input": "Привет, мир!",
-    "voice": "baya"
-  }' --output output.wav
+    "voice": "aidar",
+    "response_format": "wav"
+  }' \
+  --output output.wav
 ```
+
+### Full OpenAI-compatible request
+```bash
+curl -X POST http://localhost:8001/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "tts-1",
+    "input": "Тестовое сообщение для проверки совместимости с OpenAI API.",
+    "voice": "xenia",
+    "response_format": "mp3",
+    "speed": 1.0
+  }' \
+  --output output.mp3
+```
+
+## Notes
+- **Speed adjustment**: Silero TTS does not support speed control. The `speed` parameter is accepted but ignored with a warning.
+- **Model selection**: Silero uses its own models. The `model` parameter is accepted but ignored with a warning.
+- **PCM format**: Not supported by Silero. Will return WAV with a warning.
+- **Instructions**: Not supported by Silero. Will be ignored with a warning.
