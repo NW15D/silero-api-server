@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "silero-api-server"
 authors = [
-  { name="NW15D", email="[EMAIL_ADDRESS]" },
+  { name="NW15D", email="email@example.com" },
 ]
 description = "A simple FastAPI server to host Silero TTS"
 readme = "README.md"
