@@ -110,6 +110,11 @@ class SileroTtsService:
             # Move to temp dir for cleanup
             shutil.move(generated_path, output_path)
         
+        # Prepend 200ms silence to prevent audio clipping on playback devices
+        audio = AudioSegment.from_wav(str(output_path))
+        audio = AudioSegment.silent(200, frame_rate=self.sample_rate) + audio
+        audio.export(str(output_path), format="wav")
+
         if session:
             self.save_session_audio(output_path, session, speaker)
         return output_path
