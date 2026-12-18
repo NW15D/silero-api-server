@@ -8,6 +8,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
 from silero_api_server.tts import SileroTtsService
+from silero_api_server.openai_compat import (
+    PCM_CONTENT_TYPE,
+    PCM_SAMPLE_RATE,
+    UnknownVoiceError,
+    model_notice_level,
+    render_pcm,
+    resolve_voice,
+)
 from loguru import logger
 from typing import Optional
 
@@ -113,8 +121,8 @@ def set_model(model: ModelSelection):
         logger.error(e)
         raise HTTPException(status_code=400, detail=f"Failed to load model: {e}")
 
-# Supported voices for OpenAI API
-SUPPORTED_VOICES = {"aidar", "baya", "kseniya", "xenia"}
+# Voice validation is dynamic against the loaded model's speakers
+# (issue #3) — see openai_compat.resolve_voice; no static whitelist here.
 
 # MIME type mapping for audio formats
 AUDIO_MIME_TYPES = {
@@ -123,32 +131,38 @@ AUDIO_MIME_TYPES = {
     "aac": "audio/aac",
     "flac": "audio/flac",
     "wav": "audio/wav",
-    "pcm": "audio/pcm",  # Will be converted to wav with warning
+    "pcm": "audio/pcm",  # Raw PCM per OpenAI spec (24kHz s16le mono, issue #3)
     "ogg": "audio/ogg"   # OGG Opus for Telegram voice messages
 }
 
 @app.post("/v1/audio/speech")
 def openai_speech(request: OpenAI_Speech_Request):
-    # Validate voice
-    voice = request.voice or "baya"
-    if voice not in SUPPORTED_VOICES:
-        raise HTTPException(
-            status_code=400, 
-            detail=f"Voice '{voice}' not supported. Use one of: {', '.join(SUPPORTED_VOICES)}"
-        )
+    # Validate voice against the dynamic speakers of the loaded model;
+    # "random" is resolved to a random speaker BEFORE the check (issue #3)
+    try:
+        voice = resolve_voice(request.voice, tts_service.get_speakers())
+    except UnknownVoiceError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if request.voice == "random":
+        logger.debug(f"voice=random resolved to '{voice}'")
     
-    # Log ignored parameters for OpenAI compatibility
-    if request.model and request.model not in ["tts-1", "tts-1-hd"]:
+    # Log ignored parameters for OpenAI compatibility (issue #3):
+    # silero-* / tts-1* names map to the loaded model -> debug,
+    # WARNING only for genuinely unknown models
+    model_level = model_notice_level(request.model)
+    if model_level == "warning":
         logger.warning(f"Model '{request.model}' not supported by Silero, using default")
+    elif model_level == "debug":
+        logger.debug(f"Model '{request.model}' maps to the loaded Silero model, using default")
     
     if request.speed and request.speed != 1.0:
         logger.warning(f"Speed adjustment not supported by Silero, ignoring speed={request.speed}")
     
     if request.instructions:
-        logger.warning(f"Instructions not supported by Silero, ignoring: {request.instructions}")
+        logger.debug(f"Instructions not supported by Silero, ignoring: {request.instructions}")
     
     if request.api_key:
-        logger.warning(f"API key not required for local Silero server, ignoring")
+        logger.debug("API key not required for local Silero server, ignoring")
     
     # Clean ellipses
     text = request.input.replace("*","")
@@ -167,10 +181,20 @@ def openai_speech(request: OpenAI_Speech_Request):
         # Determine output format
         response_format = request.response_format or "mp3"
         
-        # Handle pcm format - convert to wav with warning
+        # response_format=pcm -> real raw PCM per OpenAI spec
+        # (24kHz s16le mono, headerless; resampled from service.sample_rate)
         if response_format == "pcm":
-            logger.warning("PCM format not supported by Silero, returning WAV instead")
-            response_format = "wav"
+            pcm_bytes = render_pcm(audio_path)
+            import shutil
+            shutil.rmtree(audio_path.parent, ignore_errors=True)
+            return Response(
+                content=pcm_bytes,
+                media_type=PCM_CONTENT_TYPE,
+                headers={
+                    "X-Sample-Rate": str(PCM_SAMPLE_RATE),
+                    "Content-Disposition": "attachment; filename=speech.pcm",
+                },
+            )
         elif response_format not in AUDIO_MIME_TYPES:
             logger.warning(f"Unknown format '{response_format}', using mp3")
             response_format = "mp3"
