@@ -123,8 +123,12 @@ MAX_INPUT_CHARS = 4096
 # Upper bound on raw SSML payload (with markup) checked before any parsing,
 # so malformed multi-kilobyte payloads cannot burn CPU in the parser.
 SSML_MAX_RAW_CHARS = MAX_INPUT_CHARS * 8
+# XML namespace prefix is fixed by the spec and survives ElementTree parsing.
+_XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace"
 _SSML_SPEAK_ROOT_RE = re.compile(r"^<speak(?=[\s/>])")
-_SSML_AUTOWRAP_RE = re.compile(r"<\s*/?\s*(?:break|prosody)(?=[\s/>])", re.I)
+# Single quantifier around the optional '/' keeps the scan linear on inputs
+# like '<' + ' ' * N (the old '<\s*/?\s*' backtracked quadratically).
+_SSML_AUTOWRAP_RE = re.compile(r"<\s*/?(?:break|prosody)(?=[\s/>])", re.I)
 _BREAK_TIME_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(ms|s)?$")
 
 
@@ -148,14 +152,15 @@ def prepare_text(raw: str):
     root element - then it is auto-wrapped into <speak>...</speak>.
     Anything else is plain text with tags stripped (legacy behavior).
     """
+    # Shared raw cap for BOTH ssml and plain paths, checked before any regex
+    # so oversized payloads never reach pattern matching or the XML parser.
+    if len(raw) > SSML_MAX_RAW_CHARS:
+        raise HTTPException(status_code=400, detail="Input text too long")
+
     if _SSML_SPEAK_ROOT_RE.match(raw.lstrip()):
-        if len(raw) > SSML_MAX_RAW_CHARS:
-            raise HTTPException(status_code=400, detail="Input text too long")
         return "ssml", raw.strip()
 
     if _SSML_AUTOWRAP_RE.search(raw):
-        if len(raw) > SSML_MAX_RAW_CHARS:
-            raise HTTPException(status_code=400, detail="Input text too long")
         return "ssml", f"<speak>{raw.strip()}</speak>"
 
     return "plain", _strip_tags(raw)
@@ -172,7 +177,27 @@ def validate_ssml(ssml: str) -> None:
 
     total_ms = 0
     for elem in root.iter():
-        name = _local_tag_name(elem.tag)
+        raw_tag = elem.tag
+        if not isinstance(raw_tag, str):
+            # comments / processing instructions have callable tags
+            continue
+        if raw_tag.startswith("{"):
+            # Clark notation ({urn:x}prosody): the original prefix is lost,
+            # so such markup cannot be re-serialized into valid chunks.
+            local = _local_tag_name(raw_tag)
+            raise HTTPException(
+                status_code=400,
+                detail=f"SSML namespaces are not supported: <{local}>",
+            )
+        for attr_key in elem.attrib:
+            if isinstance(attr_key, str) and attr_key.startswith("{"):
+                ns, _, attr_local = attr_key[1:].partition("}")
+                if ns != _XML_NAMESPACE:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"SSML namespaces are not supported: {attr_local}",
+                    )
+        name = _local_tag_name(raw_tag)
         if not name:
             continue
         if name not in SSML_TAGS:

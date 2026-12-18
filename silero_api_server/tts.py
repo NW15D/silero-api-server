@@ -2,6 +2,7 @@
 import os, re, time
 import shutil
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as _xml_escape, quoteattr as _xml_quoteattr
 import requests
 import torch
 import torch.package
@@ -114,33 +115,43 @@ class SileroTtsService:
         return elem.tag.rsplit("}", 1)[-1].lower()
 
     def _render_balanced(self, pieces, open_containers) -> str:
-        """Serialize pieces wrapped in reopened ancestor containers + <speak>."""
+        """Serialize pieces wrapped in reopened ancestor containers + <speak>.
+
+        Attributes are re-quoted with quoteattr and text is already escaped by
+        the caller, so the produced chunk is always well-formed XML.
+        """
         out = []
         for tag in open_containers:
-            attrs = "".join(f' {k}="{v}"' for k, v in tag.attrib.items())
+            attrs = "".join(f" {k}={_xml_quoteattr(str(v))}" for k, v in tag.attrib.items())
             out.append(f"<{tag.tag}{attrs}>")
         out.extend(pieces)
         for tag in reversed(open_containers):
             out.append(f"</{tag.tag}>")
         return "<speak>" + "".join(out) + "</speak>"
 
+    def _serialize_leaf(self, elem) -> str:
+        """Serialize an element keeping its tail, with valid XML escaping."""
+        rendered = ET.tostring(elem, encoding="unicode")
+        if elem.tail:
+            rendered += _xml_escape(elem.tail)
+        return rendered
+
     def _walk_ssml(self, root, ancestors, out, state):
         """Walk the SSML tree, emitting segments at sentence boundaries."""
         if root.text and root.text.strip():
-            out.append((root.text, list(ancestors), False))
+            # ET yields decoded text; re-escape so '&'/'<' stay valid XML.
+            out.append((_xml_escape(root.text), list(ancestors), False))
         for child in list(root):
             name = self._tag_name(child)
             if name in ("s", "p"):
                 state["boundary"] = True
-                rendered = ET.tostring(child, encoding="unicode") + (child.tail or "")
-                out.append((rendered, list(ancestors), True))
+                out.append((self._serialize_leaf(child), list(ancestors), True))
             elif len(child) == 0:
-                rendered = ET.tostring(child, encoding="unicode") + (child.tail or "")
-                out.append((rendered, list(ancestors), False))
+                out.append((self._serialize_leaf(child), list(ancestors), False))
             else:
                 self._walk_ssml(child, ancestors + [child], out, state)
                 if child.tail and child.tail.strip():
-                    out.append((child.tail, list(ancestors), False))
+                    out.append((_xml_escape(child.tail), list(ancestors), False))
 
     def split_ssml(self, ssml_text: str) -> list[str]:
         """Split long SSML into balanced <speak> chunks on closed </s>/</p> only."""

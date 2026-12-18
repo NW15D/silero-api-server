@@ -401,3 +401,159 @@ def test_b1_unknown_tag_nested_in_prosody_rejected(client, model):
     assert resp.status_code == 400
     assert "blah" in resp.json()["detail"]
     assert model.save_wav_calls == []
+
+
+# --------------------------------------------------------------------------
+# Review blocker regressions (tc-06): N1 escaping, N2 timing on plain path
+# --------------------------------------------------------------------------
+
+def _all_chunks_parse(model):
+    import xml.etree.ElementTree as ET
+
+    parsed = []
+    for call in model.save_wav_calls:
+        chunk = call["ssml_text"]
+        root = ET.fromstring(chunk)
+        assert root.tag == "speak"
+        parsed.append(root)
+    return parsed
+
+
+def test_n1_escaped_text_survives_chunking(client, model):
+    import xml.etree.ElementTree as ET
+
+    s1 = "Первое " + "а" * 330 + "."
+    s2 = "Второе " + "б" * 330 + "."
+    ssml = (
+        "<speak>AT&amp;T &lt;tag&gt; <s>" + s1 + "</s><s>" + s2
+        + "</s> tail &amp; end</speak>"
+    )
+    assert len(ssml) > 600
+    resp = client.post("/v1/audio/speech", json={
+        "input": ssml, "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 200, resp.text
+    roots = _all_chunks_parse(model)
+    assert len(roots) == 2
+    texts = "\n".join("".join(r.itertext()) for r in roots)
+    assert "AT&T" in texts
+    assert "<tag>" in texts
+    assert "tail & end" in texts
+    # raw chunk must carry escaped entities, not bare '&'
+    for call in model.save_wav_calls:
+        raw = call["ssml_text"]
+        assert "AT&amp;T" in raw or "AT&T" not in raw
+        assert "AT&T " not in raw
+        ET.fromstring(raw)
+
+
+def test_n1_attr_quotes_and_amp_across_boundary(client, model):
+    s1 = "Первое " + "а" * 330 + "."
+    s2 = "Второе " + "б" * 330 + "."
+    ssml = (
+        "<speak><prosody rate=\"slow\" note='say \"loud\" &amp; clear'>"
+        "<s>" + s1 + "</s><s>" + s2 + "</s></prosody></speak>"
+    )
+    assert len(ssml) > 600
+    resp = client.post("/v1/audio/speech", json={
+        "input": ssml, "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 200, resp.text
+    roots = _all_chunks_parse(model)
+    assert len(roots) == 2
+    for root in roots:
+        prosody = root[0]
+        assert prosody.tag == "prosody"
+        assert prosody.attrib["rate"] == "slow"
+        assert prosody.attrib["note"] == 'say "loud" & clear'
+
+
+def test_n1_cdata_lt_text_survives_chunking(client, model):
+    s1 = "Первое " + "а" * 330 + "."
+    s2 = "Второе " + "б" * 330 + "."
+    ssml = (
+        "<speak><![CDATA[a<b & c]]> <s>" + s1 + "</s><s>" + s2
+        + "</s></speak>"
+    )
+    assert len(ssml) > 600
+    resp = client.post("/v1/audio/speech", json={
+        "input": ssml, "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 200, resp.text
+    roots = _all_chunks_parse(model)
+    texts = "\n".join("".join(r.itertext()) for r in roots)
+    assert "a<b & c" in texts
+
+
+@pytest.mark.parametrize(
+    "ssml",
+    [
+        '<speak xmlns:q="urn:x"><q:prosody rate="slow">Привет</q:prosody></speak>',
+        '<speak xmlns:q="urn:x"><q:s>Привет</q:s></speak>',
+    ],
+)
+def test_n1_namespaced_tag_rejected(client, model, ssml):
+    resp = client.post("/v1/audio/speech", json={
+        "input": ssml, "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 400, resp.text
+    detail = resp.json()["detail"]
+    assert "prosody" in detail or "s" in detail
+    assert "namespace" in detail.lower()
+    assert model.save_wav_calls == []
+    assert model.apply_tts_calls == []
+
+
+def test_n1_namespaced_attr_rejected(client, model):
+    ssml = '<speak><prosody q:rate="slow" xmlns:q="urn:x">Привет</prosody></speak>'
+    resp = client.post("/v1/audio/speech", json={
+        "input": ssml, "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 400, resp.text
+    assert "namespace" in resp.json()["detail"].lower()
+    assert model.save_wav_calls == []
+
+
+def test_n1_xml_lang_attr_still_allowed(client, model):
+    resp = client.post("/v1/audio/speech", json={
+        "input": '<speak xml:lang="ru">Привет</speak>',
+        "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 200, resp.text
+
+
+def test_n2_plain_lt_spaces_50k_fast_400(client, model):
+    import time
+
+    payload = "<" + " " * 50000
+    start = time.monotonic()
+    resp = client.post("/v1/audio/speech", json={
+        "input": payload, "voice": "baya", "response_format": "wav",
+    })
+    elapsed = time.monotonic() - start
+    assert resp.status_code == 400
+    assert "too long" in resp.json()["detail"].lower()
+    assert elapsed < 0.2, f"took {elapsed:.3f}s"
+    assert model.save_wav_calls == []
+
+
+def test_n2_plain_lt_spaces_8k_is_linear():
+    import time
+
+    start = time.monotonic()
+    mode, prepared = server.prepare_text("<" + " " * 8000)
+    elapsed = time.monotonic() - start
+    assert mode == "plain"
+    assert prepared == "<" + " " * 8000
+    assert elapsed < 0.05, f"took {elapsed:.3f}s"
+
+
+def test_n2_autowrap_regex_single_quantifier():
+    from silero_api_server.server import _SSML_AUTOWRAP_RE
+
+    assert _SSML_AUTOWRAP_RE.pattern == r"<\s*/?(?:break|prosody)(?=[\s/>])"
+    assert _SSML_AUTOWRAP_RE.search("<break time=\"1s\"/>x")
+    assert _SSML_AUTOWRAP_RE.search("< /break />x")
+    assert _SSML_AUTOWRAP_RE.search("< / break />x") is None
+    assert _SSML_AUTOWRAP_RE.search("< / prosody>") is None
+    assert _SSML_AUTOWRAP_RE.search("<breaking>") is None
