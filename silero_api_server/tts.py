@@ -1,6 +1,7 @@
 # V3
 import os, re, time
 import shutil
+import xml.etree.ElementTree as ET
 import requests
 import torch
 import torch.package
@@ -97,28 +98,69 @@ class SileroTtsService:
     def wrap_ssml(self, ssml_text: str) -> str:
         """Return text wrapped in a single balanced <speak>...</speak> root."""
         text = ssml_text.strip()
-        match = re.match(r"^<speak\b[^>]*>(.*)</speak>$", text, re.S | re.I)
-        if match:
-            return f"<speak>{match.group(1)}</speak>"
-        return f"<speak>{text}</speak>"
+        inner = self._ssml_inner(text)
+        return f"<speak>{inner}</speak>"
+
+    _SPEAK_ROOT_RE = re.compile(r"^<speak(?=[\s/>])[^>]*>(.*)</speak>$", re.S | re.I)
+
+    def _ssml_inner(self, text: str) -> str:
+        match = self._SPEAK_ROOT_RE.match(text)
+        return match.group(1) if match else text
+
+    @staticmethod
+    def _tag_name(elem) -> str:
+        if not isinstance(elem.tag, str):
+            return ""
+        return elem.tag.rsplit("}", 1)[-1].lower()
+
+    def _render_balanced(self, pieces, open_containers) -> str:
+        """Serialize pieces wrapped in reopened ancestor containers + <speak>."""
+        out = []
+        for tag in open_containers:
+            attrs = "".join(f' {k}="{v}"' for k, v in tag.attrib.items())
+            out.append(f"<{tag.tag}{attrs}>")
+        out.extend(pieces)
+        for tag in reversed(open_containers):
+            out.append(f"</{tag.tag}>")
+        return "<speak>" + "".join(out) + "</speak>"
+
+    def _walk_ssml(self, root, ancestors, out, state):
+        """Walk the SSML tree, emitting segments at sentence boundaries."""
+        if root.text and root.text.strip():
+            out.append((root.text, list(ancestors), False))
+        for child in list(root):
+            name = self._tag_name(child)
+            if name in ("s", "p"):
+                state["boundary"] = True
+                rendered = ET.tostring(child, encoding="unicode") + (child.tail or "")
+                out.append((rendered, list(ancestors), True))
+            elif len(child) == 0:
+                rendered = ET.tostring(child, encoding="unicode") + (child.tail or "")
+                out.append((rendered, list(ancestors), False))
+            else:
+                self._walk_ssml(child, ancestors + [child], out, state)
+                if child.tail and child.tail.strip():
+                    out.append((child.tail, list(ancestors), False))
 
     def split_ssml(self, ssml_text: str) -> list[str]:
         """Split long SSML into balanced <speak> chunks on closed </s>/</p> only."""
         text = ssml_text.strip()
-        match = re.match(r"^<speak\b[^>]*>(.*)</speak>$", text, re.S | re.I)
-        inner = match.group(1) if match else text
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError as exc:
+            raise ValueError(f"invalid SSML markup: {exc}")
 
+        root_name = self._tag_name(root)
+        if root_name == "speak":
+            inner_root = root
+        else:
+            inner_root = ET.Element("speak")
+            inner_root.append(root)
+
+        state = {"boundary": False}
         segments = []
-        last = 0
-        found_boundary = False
-        for m in re.finditer(r".*?</(?:s|p)>", inner, re.S | re.I):
-            segments.append(inner[last:m.end()])
-            last = m.end()
-            found_boundary = True
-        tail = inner[last:].strip()
-        if tail:
-            segments.append(tail)
-        segments = [seg.strip() for seg in segments if seg.strip()]
+        self._walk_ssml(inner_root, [], segments, state)
+        found_boundary = state["boundary"]
 
         if not found_boundary or not segments:
             raise ValueError(
@@ -127,16 +169,25 @@ class SileroTtsService:
             )
 
         chunks = []
-        current = ""
-        for seg in segments:
-            candidate = f"{current}{seg}" if current else seg
-            if current and len(f"<speak>{candidate}</speak>") > self.max_char_length:
-                chunks.append(f"<speak>{current}</speak>")
-                current = seg
-            else:
-                current = candidate
-        if current:
-            chunks.append(f"<speak>{current}</speak>")
+        current_pieces = []
+        current_anc = []
+        current_len = 0
+        for rendered, anc, _ in segments:
+            overhead = 16 + 34 * len(anc)
+            if current_pieces and (anc != current_anc):
+                chunks.append(self._render_balanced(current_pieces, current_anc))
+                current_pieces, current_anc = [], []
+                current_len = 0
+            if current_pieces and current_len + overhead + len(rendered) > self.max_char_length:
+                chunks.append(self._render_balanced(current_pieces, current_anc))
+                current_pieces, current_anc = [], []
+                current_len = 0
+            if not current_anc:
+                current_anc = list(anc)
+            current_pieces.append(rendered)
+            current_len += len(rendered)
+        if current_pieces:
+            chunks.append(self._render_balanced(current_pieces, current_anc))
         return chunks
 
     def generate(self, speaker, text, session="", ssml=False):

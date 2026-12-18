@@ -2,6 +2,7 @@
 import pathlib
 import os
 import re
+import xml.etree.ElementTree as ET
 from fastapi import FastAPI, Response, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -117,13 +118,26 @@ def set_model(model: ModelSelection):
 # SSML support (issue #1)
 SSML_TAGS = {"speak", "p", "s", "break", "prosody"}
 SSML_AUTOWRAP_TAGS = {"break", "prosody"}
-SSML_TAG_RE = re.compile(r"<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9]*)([^<>]*?)(/?)\s*>")
 SSML_MAX_BREAK_MS = 5000
 MAX_INPUT_CHARS = 4096
+# Upper bound on raw SSML payload (with markup) checked before any parsing,
+# so malformed multi-kilobyte payloads cannot burn CPU in the parser.
+SSML_MAX_RAW_CHARS = MAX_INPUT_CHARS * 8
+_SSML_SPEAK_ROOT_RE = re.compile(r"^<speak(?=[\s/>])")
+_SSML_AUTOWRAP_RE = re.compile(r"<\s*/?\s*(?:break|prosody)(?=[\s/>])", re.I)
+_BREAK_TIME_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(ms|s)?$")
 
 
 def _strip_tags(text: str) -> str:
-    return re.sub(r"<[^>]+>", "", text)
+    # [^<>]* cannot cross a tag boundary: linear in input size (no ReDoS on
+    # long runs of '<' without '>').
+    return re.sub(r"<[^<>]*>", "", text)
+
+
+def _local_tag_name(tag) -> str:
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1].lower()
 
 
 def prepare_text(raw: str):
@@ -134,44 +148,60 @@ def prepare_text(raw: str):
     root element - then it is auto-wrapped into <speak>...</speak>.
     Anything else is plain text with tags stripped (legacy behavior).
     """
-    if raw.lstrip().startswith("<speak"):
+    if _SSML_SPEAK_ROOT_RE.match(raw.lstrip()):
+        if len(raw) > SSML_MAX_RAW_CHARS:
+            raise HTTPException(status_code=400, detail="Input text too long")
         return "ssml", raw.strip()
 
-    tags = {m.group(2).lower() for m in SSML_TAG_RE.finditer(raw)}
-    if tags & SSML_AUTOWRAP_TAGS:
+    if _SSML_AUTOWRAP_RE.search(raw):
+        if len(raw) > SSML_MAX_RAW_CHARS:
+            raise HTTPException(status_code=400, detail="Input text too long")
         return "ssml", f"<speak>{raw.strip()}</speak>"
 
     return "plain", _strip_tags(raw)
 
 
 def validate_ssml(ssml: str) -> None:
-    """Validate SSML markup: tag whitelist and total break duration."""
-    for match in SSML_TAG_RE.finditer(ssml):
-        tag = match.group(2).lower()
-        if tag not in SSML_TAGS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"SSML tag <{tag}> is not supported. Allowed: {', '.join(sorted(SSML_TAGS))}",
-            )
+    """Validate SSML markup with an XML parser: whitelist and break duration."""
+    if len(ssml) > SSML_MAX_RAW_CHARS:
+        raise HTTPException(status_code=400, detail="Input text too long")
+    try:
+        root = ET.fromstring(ssml)
+    except ET.ParseError:
+        raise HTTPException(status_code=400, detail="invalid SSML markup")
 
     total_ms = 0
-    for match in re.finditer(r"<\s*break\b([^<>]*?)/?\s*>", ssml, re.I):
-        attrs = match.group(1)
-        time_match = re.search(r"time\s*=\s*[\"']([^\"']+)[\"']", attrs, re.I)
-        if not time_match:
+    for elem in root.iter():
+        name = _local_tag_name(elem.tag)
+        if not name:
             continue
-        raw = time_match.group(1).strip().lower()
-        unit_match = re.match(r"^(\d+(?:\.\d+)?)\s*(ms|s)?$", raw)
-        if not unit_match:
-            raise HTTPException(status_code=400, detail=f"Invalid break time: '{raw}'")
-        value = float(unit_match.group(1))
-        unit = unit_match.group(2)
-        if unit == "ms":
-            total_ms += value
-        elif unit == "s":
-            total_ms += value * 1000
-        else:
-            raise HTTPException(status_code=400, detail=f"Invalid break time: '{raw}' (use s or ms)")
+        if name not in SSML_TAGS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SSML tag <{name}> is not supported. Allowed: {', '.join(sorted(SSML_TAGS))}",
+            )
+        if name == "break":
+            time_value = None
+            for attr_key, attr_val in elem.attrib.items():
+                if _local_tag_name(attr_key) == "time":
+                    time_value = attr_val
+            if time_value is None:
+                continue
+            raw_time = time_value.strip().lower()
+            unit_match = _BREAK_TIME_RE.match(raw_time)
+            if not unit_match:
+                raise HTTPException(status_code=400, detail=f"Invalid break time: '{raw_time}'")
+            value = float(unit_match.group(1))
+            unit = unit_match.group(2)
+            if unit == "ms":
+                total_ms += value
+            elif unit == "s":
+                total_ms += value * 1000
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid break time: '{raw_time}' (use s or ms)",
+                )
 
     if total_ms > SSML_MAX_BREAK_MS:
         raise HTTPException(

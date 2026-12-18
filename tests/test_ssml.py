@@ -285,3 +285,119 @@ def test_plain_mp3_format_still_works(client, model):
     assert resp.status_code == 200, resp.text
     assert resp.headers["content-type"] == "audio/mpeg"
     assert resp.content
+
+
+# --------------------------------------------------------------------------
+# Review blocker regressions (tc-03)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "ssml, tag_name",
+    [
+        ("<speak><_foo>hi</_foo></speak>", "_foo"),
+        ("<speak><123>hi</123></speak>", "123"),
+        ('<speak><emphasis attr="x<s>"/>hi</speak>', "emphasis"),
+    ],
+)
+def test_b1_unknown_tags_rejected_by_xml_parser(client, model, ssml, tag_name):
+    resp = client.post("/v1/audio/speech", json={
+        "input": ssml, "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert tag_name in detail or "invalid SSML markup" in detail
+    assert model.save_wav_calls == []
+    assert model.apply_tts_calls == []
+
+
+def test_b1_unknown_tag_message_contains_tag_name(client, model):
+    resp = client.post("/v1/audio/speech", json={
+        "input": "<speak><_foo>hi</_foo></speak>",
+        "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 400
+    assert "_foo" in resp.json()["detail"]
+    assert model.save_wav_calls == []
+
+
+def test_b2_prosody_container_reopened_per_chunk(client, model, monkeypatch):
+    from silero_api_server import server as srv
+
+    s1 = "Первое " + "а" * 330 + "."
+    s2 = "Второе " + "б" * 330 + "."
+    s3 = "Третье " + "в" * 330 + "."
+    ssml = (
+        '<speak><prosody rate="slow"><s>' + s1 + "</s><s>" + s2 + "</s><s>"
+        + s3 + "</s></prosody></speak>"
+    )
+    assert len(ssml) > 600
+
+    resp = client.post("/v1/audio/speech", json={
+        "input": ssml, "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 200, resp.text
+    assert len(model.save_wav_calls) == 3
+    for call in model.save_wav_calls:
+        chunk = call["ssml_text"]
+        assert chunk.startswith("<speak>") and chunk.endswith("</speak>")
+        assert chunk.count("<prosody") == chunk.count("</prosody>") == 1
+        assert chunk.count("<s>") == chunk.count("</s>")
+        # every chunk is valid, balanced XML
+        assert srv.ET.fromstring(chunk).tag == "speak"
+        assert 'rate="slow"' in chunk
+
+
+def test_b3_unclosed_speak_large_payload_fast_400(client, model):
+    import time
+
+    payload = "<speak " + " " * 50000
+    start = time.monotonic()
+    resp = client.post("/v1/audio/speech", json={
+        "input": payload, "voice": "baya", "response_format": "wav",
+    })
+    elapsed = time.monotonic() - start
+    assert resp.status_code == 400
+    assert elapsed < 0.2, f"took {elapsed:.3f}s"
+    assert model.save_wav_calls == []
+
+
+def test_minor_speaking_plain_not_ssml(client, model):
+    mode, prepared = server.prepare_text("<speaking of which> hello")
+    assert mode == "plain"
+    assert prepared == " hello"
+    resp = client.post("/v1/audio/speech", json={
+        "input": "<speaking of which> hello",
+        "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 200, resp.text
+    assert model.save_wav_calls[0]["text"] is not None
+    assert model.save_wav_calls[0]["ssml_text"] is None
+
+
+def test_minor_detect_speak_root_boundary():
+    mode, _ = server.prepare_text("<speak>Привет</speak>")
+    assert mode == "ssml"
+    mode, _ = server.prepare_text('<speak version="1.0">Привет</speak>')
+    assert mode == "ssml"
+    mode, text = server.prepare_text("<speaking of which> hello")
+    assert mode == "plain"
+
+
+def test_minor_lone_closing_prosody_rejected(client, model):
+    resp = client.post("/v1/audio/speech", json={
+        "input": "</prosody>",
+        "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 400
+    assert "invalid SSML markup" in resp.json()["detail"]
+    assert model.save_wav_calls == []
+
+
+def test_b1_unknown_tag_nested_in_prosody_rejected(client, model):
+    resp = client.post("/v1/audio/speech", json={
+        "input": '<speak><prosody rate="slow"><blah>x</blah></prosody></speak>',
+        "voice": "baya", "response_format": "wav",
+    })
+    assert resp.status_code == 400
+    assert "blah" in resp.json()["detail"]
+    assert model.save_wav_calls == []
