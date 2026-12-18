@@ -5,6 +5,7 @@ from fastapi import FastAPI, Response, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from pydantic import BaseModel
 import uvicorn
 from silero_api_server.tts import SileroTtsService
@@ -80,7 +81,10 @@ def generate(voice: Voice):
             audio = tts_service.generate(voice.speaker, voice.text, voice.session)
         else:
             audio = tts_service.generate(voice.speaker, voice.text)
-        return FileResponse(audio)
+        return FileResponse(
+            audio,
+            background=BackgroundTask(tts_service.cleanup, audio),
+        )
     except Exception as e:
         logger.error(e)
         raise HTTPException(status_code=500, detail=f"{voice.speaker} generation failed: {e}")

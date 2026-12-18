@@ -96,6 +96,8 @@ class SileroTtsService:
             for chunk in text_chunks:
                 # save_wav returns the path to the generated file
                 generated_path = self.model.save_wav(text=chunk, speaker=speaker, sample_rate=self.sample_rate)
+                # Keep intermediate artifacts inside our temp_dir rather than CWD
+                generated_path = Path(shutil.move(generated_path, Path(temp_dir) / Path(generated_path).name))
                 combined_wav += AudioSegment.silent(500) # Insert 500ms pause
                 combined_wav += AudioSegment.from_file(generated_path)
                 # Clean up generated file
@@ -187,21 +189,50 @@ class SileroTtsService:
         lang_base_url = 'https://models.silero.ai/models/tts'
         lang_urls = {}
 
-        # Parse initial web directory for languages
-        response = requests.get(lang_base_url)
-        langs = [lang.split('/')[0] for lang in response.text.split('<a href="')][1:]
+        def _cached_langs():
+            if lang_file.exists():
+                with lang_file.open('r') as fh:
+                    logger.info('Falling back to cached language index')
+                    return json.load(fh)
+            return None
 
-        # Enter each web directory and grab vX model file links
-        for lang in langs:
-            response = requests.get(f"{lang_base_url}/{lang}")
+        try:
+            # Parse initial web directory for languages
+            response = requests.get(lang_base_url, timeout=10)
             if not response.ok:
-                raise f"Failed to get languages: {response.status_code}"
-            lang_files = [f.split('"')[0] for f in response.text.split('<a href="')][1:]
+                raise RuntimeError(
+                    f"Failed to get languages: {response.status_code}"
+                )
+            langs = [lang.split('/')[0] for lang in response.text.split('<a href="')][1:]
 
-            # If a valid v3/v4/v5 file, add to list
-            for lang_file in lang_files:
-                if lang_file.startswith(('v3', 'v4', 'v5')):
-                    lang_urls[lang_file]=f"{lang_base_url}/{lang}/{lang_file}"
+            # Enter each web directory and grab vX model file links
+            for lang in langs:
+                response = requests.get(f"{lang_base_url}/{lang}", timeout=10)
+                if not response.ok:
+                    raise RuntimeError(
+                        f"Failed to get languages: {response.status_code}"
+                    )
+                lang_files = [f.split('"')[0] for f in response.text.split('<a href="')][1:]
+
+                # If a valid v3/v4/v5 file, add to list
+                for lang_file in lang_files:
+                    if lang_file.startswith(('v3', 'v4', 'v5')):
+                        lang_urls[lang_file]=f"{lang_base_url}/{lang}/{lang_file}"
+        except Exception as exc:
+            cached = _cached_langs()
+            if cached is not None:
+                logger.warning(f"Failed to fetch language index ({exc}); using cache")
+                return cached
+            if isinstance(exc, RuntimeError):
+                raise
+            raise RuntimeError(f"Failed to get languages: {exc}") from exc
         with open('langs.json','w') as fh:
             json.dump(lang_urls,fh)
         return lang_urls
+
+    def cleanup(self, audio_path) -> None:
+        "Remove the temporary directory that owns generated audio (never raises)."
+        try:
+            shutil.rmtree(Path(audio_path).parent, ignore_errors=True)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(f"Failed to cleanup temp dir for {audio_path}: {exc}")
