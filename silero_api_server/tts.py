@@ -1,5 +1,5 @@
 # V3
-import os, time
+import os, re, time
 import shutil
 import requests
 import torch
@@ -66,49 +66,124 @@ class SileroTtsService:
         self.model = torch.package.PackageImporter(self.model_file).load_pickle("tts_models", "model")
         self.model.to(self.device)
 
-    def generate(self, speaker, text, session=""):
+    def generate_ssml(self, speaker, ssml_text, temp_dir, output_path):
+        """Generate wav from SSML markup (no morphology step)."""
+        if len(ssml_text) > self.max_char_length:
+            chunks = self.split_ssml(ssml_text)
+        else:
+            chunks = [self.wrap_ssml(ssml_text)]
+
+        combined_wav = None
+        for idx, chunk in enumerate(chunks):
+            # Always pass an explicit audio_path: model default is test.wav in CWD
+            chunk_path = Path(temp_dir) / f"chunk_{idx}.wav"
+            self.model.save_wav(
+                ssml_text=chunk,
+                speaker=speaker,
+                sample_rate=self.sample_rate,
+                audio_path=str(chunk_path),
+            )
+            if not chunk_path.exists():
+                raise RuntimeError("Model did not produce audio for SSML chunk")
+            segment = AudioSegment.from_wav(str(chunk_path))
+            if combined_wav is None:
+                combined_wav = segment
+            else:
+                combined_wav = combined_wav + AudioSegment.silent(500) + segment
+            chunk_path.unlink()
+
+        combined_wav.export(str(output_path), format="wav")
+
+    def wrap_ssml(self, ssml_text: str) -> str:
+        """Return text wrapped in a single balanced <speak>...</speak> root."""
+        text = ssml_text.strip()
+        match = re.match(r"^<speak\b[^>]*>(.*)</speak>$", text, re.S | re.I)
+        if match:
+            return f"<speak>{match.group(1)}</speak>"
+        return f"<speak>{text}</speak>"
+
+    def split_ssml(self, ssml_text: str) -> list[str]:
+        """Split long SSML into balanced <speak> chunks on closed </s>/</p> only."""
+        text = ssml_text.strip()
+        match = re.match(r"^<speak\b[^>]*>(.*)</speak>$", text, re.S | re.I)
+        inner = match.group(1) if match else text
+
+        segments = []
+        last = 0
+        found_boundary = False
+        for m in re.finditer(r".*?</(?:s|p)>", inner, re.S | re.I):
+            segments.append(inner[last:m.end()])
+            last = m.end()
+            found_boundary = True
+        tail = inner[last:].strip()
+        if tail:
+            segments.append(tail)
+        segments = [seg.strip() for seg in segments if seg.strip()]
+
+        if not found_boundary or not segments:
+            raise ValueError(
+                f"SSML text longer than {self.max_char_length} characters has no "
+                "sentence boundaries: use <s> sentences"
+            )
+
+        chunks = []
+        current = ""
+        for seg in segments:
+            candidate = f"{current}{seg}" if current else seg
+            if current and len(f"<speak>{candidate}</speak>") > self.max_char_length:
+                chunks.append(f"<speak>{current}</speak>")
+                current = seg
+            else:
+                current = candidate
+        if current:
+            chunks.append(f"<speak>{current}</speak>")
+        return chunks
+
+    def generate(self, speaker, text, session="", ssml=False):
         import tempfile
         
         # Validate speaker
         if speaker not in self.model.speakers:
             raise ValueError(f"Speaker '{speaker}' not available. Available: {list(self.model.speakers)}")
         
-        # Apply morphology and transliteration for Russian and Ukrainian
-        lang_code = None
-        if "_ru" in self.current_model:
-            lang_code = "ru"
-        elif "_ua" in self.current_model or "_uk" in self.current_model:
-            lang_code = "uk"
-            
-        if lang_code:
-            logger.debug(f"Applying morphology ({lang_code}) to: {text}")
-            text = apply_morphology(text, lang_code)
-            logger.debug(f"Morphed text: {text}")
-
         # Create temp directory for output
         temp_dir = tempfile.mkdtemp()
+        output_path = Path(temp_dir) / "output.wav"
 
-        if len(text) > self.max_char_length:
-            # Handle long text input
-            text_chunks = self.split_text(text)
-            combined_wav = AudioSegment.empty()
-
-            for chunk in text_chunks:
-                # save_wav returns the path to the generated file
-                generated_path = self.model.save_wav(text=chunk, speaker=speaker, sample_rate=self.sample_rate)
-                combined_wav += AudioSegment.silent(500) # Insert 500ms pause
-                combined_wav += AudioSegment.from_file(generated_path)
-                # Clean up generated file
-                Path(generated_path).unlink()
-
-            output_path = Path(temp_dir) / "output.wav"
-            combined_wav.export(output_path, format="wav")
+        if ssml:
+            self.generate_ssml(speaker, text, temp_dir, output_path)
         else:
-            # save_wav returns the path to the generated file
-            generated_path = self.model.save_wav(text=text, speaker=speaker, sample_rate=self.sample_rate)
-            output_path = Path(temp_dir) / "output.wav"
-            # Move to temp dir for cleanup
-            shutil.move(generated_path, output_path)
+            # Apply morphology and transliteration for Russian and Ukrainian
+            lang_code = None
+            if "_ru" in self.current_model:
+                lang_code = "ru"
+            elif "_ua" in self.current_model or "_uk" in self.current_model:
+                lang_code = "uk"
+                
+            if lang_code:
+                logger.debug(f"Applying morphology ({lang_code}) to: {text}")
+                text = apply_morphology(text, lang_code)
+                logger.debug(f"Morphed text: {text}")
+
+            if len(text) > self.max_char_length:
+                # Handle long text input
+                text_chunks = self.split_text(text)
+                combined_wav = AudioSegment.empty()
+
+                for chunk in text_chunks:
+                    # save_wav returns the path to the generated file
+                    generated_path = self.model.save_wav(text=chunk, speaker=speaker, sample_rate=self.sample_rate)
+                    combined_wav += AudioSegment.silent(500) # Insert 500ms pause
+                    combined_wav += AudioSegment.from_file(generated_path)
+                    # Clean up generated file
+                    Path(generated_path).unlink()
+
+                combined_wav.export(output_path, format="wav")
+            else:
+                # save_wav returns the path to the generated file
+                generated_path = self.model.save_wav(text=text, speaker=speaker, sample_rate=self.sample_rate)
+                # Move to temp dir for cleanup
+                shutil.move(generated_path, output_path)
         
         # Prepend 200ms silence to prevent audio clipping on playback devices
         audio = AudioSegment.from_wav(str(output_path))

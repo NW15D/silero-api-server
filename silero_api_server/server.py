@@ -1,6 +1,7 @@
 
 import pathlib
 import os
+import re
 from fastapi import FastAPI, Response, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -113,6 +114,72 @@ def set_model(model: ModelSelection):
         logger.error(e)
         raise HTTPException(status_code=400, detail=f"Failed to load model: {e}")
 
+# SSML support (issue #1)
+SSML_TAGS = {"speak", "p", "s", "break", "prosody"}
+SSML_AUTOWRAP_TAGS = {"break", "prosody"}
+SSML_TAG_RE = re.compile(r"<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9]*)([^<>]*?)(/?)\s*>")
+SSML_MAX_BREAK_MS = 5000
+MAX_INPUT_CHARS = 4096
+
+
+def _strip_tags(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", text)
+
+
+def prepare_text(raw: str):
+    """Decide whether raw input is SSML and return (mode, prepared_text).
+
+    SSML mode is selected when the text (after lstrip) starts with <speak,
+    or when it uses pause/intonation markup (<break>/<prosody>) without a
+    root element - then it is auto-wrapped into <speak>...</speak>.
+    Anything else is plain text with tags stripped (legacy behavior).
+    """
+    if raw.lstrip().startswith("<speak"):
+        return "ssml", raw.strip()
+
+    tags = {m.group(2).lower() for m in SSML_TAG_RE.finditer(raw)}
+    if tags & SSML_AUTOWRAP_TAGS:
+        return "ssml", f"<speak>{raw.strip()}</speak>"
+
+    return "plain", _strip_tags(raw)
+
+
+def validate_ssml(ssml: str) -> None:
+    """Validate SSML markup: tag whitelist and total break duration."""
+    for match in SSML_TAG_RE.finditer(ssml):
+        tag = match.group(2).lower()
+        if tag not in SSML_TAGS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SSML tag <{tag}> is not supported. Allowed: {', '.join(sorted(SSML_TAGS))}",
+            )
+
+    total_ms = 0
+    for match in re.finditer(r"<\s*break\b([^<>]*?)/?\s*>", ssml, re.I):
+        attrs = match.group(1)
+        time_match = re.search(r"time\s*=\s*[\"']([^\"']+)[\"']", attrs, re.I)
+        if not time_match:
+            continue
+        raw = time_match.group(1).strip().lower()
+        unit_match = re.match(r"^(\d+(?:\.\d+)?)\s*(ms|s)?$", raw)
+        if not unit_match:
+            raise HTTPException(status_code=400, detail=f"Invalid break time: '{raw}'")
+        value = float(unit_match.group(1))
+        unit = unit_match.group(2)
+        if unit == "ms":
+            total_ms += value
+        elif unit == "s":
+            total_ms += value * 1000
+        else:
+            raise HTTPException(status_code=400, detail=f"Invalid break time: '{raw}' (use s or ms)")
+
+    if total_ms > SSML_MAX_BREAK_MS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Total break time {int(total_ms)}ms exceeds {SSML_MAX_BREAK_MS}ms",
+        )
+
+
 # Supported voices for OpenAI API
 SUPPORTED_VOICES = {"aidar", "baya", "kseniya", "xenia"}
 
@@ -151,18 +218,32 @@ def openai_speech(request: OpenAI_Speech_Request):
         logger.warning(f"API key not required for local Silero server, ignoring")
     
     # Clean ellipses
-    text = request.input.replace("*","")
-    
-    # Strip SSML tags if present
-    import re
-    text = re.sub(r'<[^>]+>', '', text)
-    
-    # Validate input length (prevent DoS) - OpenAI limit is 4096
-    if len(text) > 4096:
+    raw_text = request.input.replace("*", "")
+
+    mode, text = prepare_text(raw_text)
+    is_ssml = mode == "ssml"
+
+    if is_ssml:
+        validate_ssml(text)
+        bare_text = _strip_tags(text)
+    else:
+        bare_text = text
+
+    # Validate input length (prevent DoS) - OpenAI limit is 4096, counted on
+    # bare text without SSML tags
+    if len(bare_text) > MAX_INPUT_CHARS:
         raise HTTPException(status_code=400, detail="Input text too long (max 4096 characters)")
-    
+
     try:
-        audio_path = tts_service.generate(voice, text)
+        if is_ssml:
+            try:
+                audio_path = tts_service.generate(voice, text, ssml=True)
+            except ValueError as e:
+                if "use <s> sentences" in str(e):
+                    raise HTTPException(status_code=400, detail=str(e))
+                raise
+        else:
+            audio_path = tts_service.generate(voice, text)
         
         # Determine output format
         response_format = request.response_format or "mp3"
@@ -225,6 +306,8 @@ def openai_speech(request: OpenAI_Speech_Request):
             headers={"Content-Disposition": f"attachment; filename=speech.{response_format}"}
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(e)
         raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
