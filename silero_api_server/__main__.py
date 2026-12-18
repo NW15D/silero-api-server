@@ -22,7 +22,10 @@ if help not in args:
         for lang in tts_service.langs.keys():
             print(lang)
     else:
-        tts_service.load_model(args.model)
+        # The service already loads model_id="v5_ru.pt" in __init__; only
+        # switch when a different model was requested (LRU caches it).
+        if args.model != tts_service.current_model:
+            tts_service.load_model(args.model)
         
         async def main():
             tasks = []

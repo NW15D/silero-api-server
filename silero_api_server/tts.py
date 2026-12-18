@@ -1,6 +1,8 @@
 # V3
 import os, time
 import shutil
+import threading
+from collections import OrderedDict
 import requests
 import torch
 import torch.package
@@ -16,11 +18,19 @@ class SileroTtsService:
     """
     Generate TTS wav files using Silero
     """
-    def __init__(self, sample_path, model_id="v5_ru.pt") -> None:
+    def __init__(self, sample_path, model_id="v5_ru.pt", model_cache_size=2) -> None:
         self.sample_text = "Удалена библиотека torchvision (так как для TTS она не требуется, а только скачивает лишние мегабайты)."
         self.sample_path = Path(sample_path)
         self.sessions_path = None
         self.current_model = model_id
+
+        # Serialize every access to the model: generation (FastAPI threadpool and
+        # Wyoming executor threads) and model loading/switching must not overlap.
+        self._lock = threading.Lock()
+        # LRU cache of loaded models (model_id -> model)
+        self._models = OrderedDict()
+        self.model_cache_size = max(1, int(model_cache_size))
+        self.model = None
 
         # Silero works fine on CPU, but use CUDA if available
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -52,21 +62,53 @@ class SileroTtsService:
         # Download the model. Default to ru.
         if model_id not in self.langs:
             raise Exception(f"{model_id} not in {list(self.langs.keys())}")
-        
-        model_url = self.langs[model_id]
-        self.model_file = Path(model_id)
 
-        if not Path.is_file(self.model_file):
-            logger.warning(f"Downloading Silero {model_id} model...") 
-            torch.hub.download_url_to_file(model_url,
-                                        self.model_file)  
-            logger.info(f"Model download completed.")
-        
-        self.current_model = model_id
-        self.model = torch.package.PackageImporter(self.model_file).load_pickle("tts_models", "model")
-        self.model.to(self.device)
+        with self._lock:
+            # LRU hit: reuse the already loaded model, no re-import.
+            if model_id in self._models:
+                self._models.move_to_end(model_id)
+                self.model_file = Path(model_id)
+                self.current_model = model_id
+                self.model = self._models[model_id]
+                logger.info(f"Using cached model {model_id}")
+                return
+
+            model_url = self.langs[model_id]
+            self.model_file = Path(model_id)
+
+            if not Path.is_file(self.model_file):
+                logger.warning(f"Downloading Silero {model_id} model...")
+                torch.hub.download_url_to_file(model_url,
+                                            self.model_file)
+                logger.info(f"Model download completed.")
+
+            model = torch.package.PackageImporter(self.model_file).load_pickle("tts_models", "model")
+            model.to(self.device)
+
+            self._models[model_id] = model
+            self.current_model = model_id
+            self.model = model
+
+            # Evict least-recently-used models beyond the cache capacity.
+            evicted = False
+            while len(self._models) > self.model_cache_size:
+                for old_id in list(self._models.keys()):
+                    if old_id == self.current_model:
+                        continue
+                    del self._models[old_id]
+                    evicted = True
+                    break
+                else:
+                    break
+            if evicted:
+                if hasattr(torch.cuda, "is_available") and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     def generate(self, speaker, text, session=""):
+        with self._lock:
+            return self._generate(speaker, text, session)
+
+    def _generate(self, speaker, text, session=""):
         import tempfile
         
         # Validate speaker
@@ -155,22 +197,24 @@ class SileroTtsService:
 
     def get_speakers(self):
         "List different speakers in model"
-        return self.model.speakers
+        with self._lock:
+            return self.model.speakers
 
     def generate_samples(self):
         "Remove current samples and generate new ones for all speakers."
-        logger.warning("Removing current samples")
-        for file in self.sample_path.iterdir():
-            os.remove(self.sample_path.joinpath(file))
+        with self._lock:
+            logger.warning("Removing current samples")
+            for file in self.sample_path.iterdir():
+                os.remove(self.sample_path.joinpath(file))
 
-        logger.info("Creating new samples. This should take a minute...")
-        for speaker in self.model.speakers: 
-            sample_name = Path(self.sample_path.joinpath(f"{speaker}.wav"))
-            if sample_name.exists():
-                continue
-            audio = Path(self.model.save_wav(text=self.sample_text,speaker=speaker,sample_rate=self.sample_rate))
-            audio.rename(self.sample_path.joinpath(sample_name))
-        logger.info("New samples created")
+            logger.info("Creating new samples. This should take a minute...")
+            for speaker in self.model.speakers: 
+                sample_name = Path(self.sample_path.joinpath(f"{speaker}.wav"))
+                if sample_name.exists():
+                    continue
+                audio = Path(self.model.save_wav(text=self.sample_text,speaker=speaker,sample_rate=self.sample_rate))
+                audio.rename(self.sample_path.joinpath(sample_name))
+            logger.info("New samples created")
 
     def update_sample_text(self,text: str):
         "Update the text used to generate samples"
@@ -215,9 +259,9 @@ class SileroTtsService:
                 lang_files = [f.split('"')[0] for f in response.text.split('<a href="')][1:]
 
                 # If a valid v3/v4/v5 file, add to list
-                for lang_file in lang_files:
-                    if lang_file.startswith(('v3', 'v4', 'v5')):
-                        lang_urls[lang_file]=f"{lang_base_url}/{lang}/{lang_file}"
+                for remote_file in lang_files:
+                    if remote_file.startswith(('v3', 'v4', 'v5')):
+                        lang_urls[remote_file]=f"{lang_base_url}/{lang}/{remote_file}"
         except Exception as exc:
             cached = _cached_langs()
             if cached is not None:
