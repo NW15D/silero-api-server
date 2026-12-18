@@ -125,6 +125,14 @@ def test_resolve_voice_unknown_raises_with_listing():
     assert "random" in msg
 
 
+def test_resolve_voice_empty_speakers_is_explicit_error():
+    # model not loaded / switched mid-flight -> 400, not a 500 via fallback
+    with pytest.raises(UnknownVoiceError):
+        resolve_voice("baya", [])
+    with pytest.raises(UnknownVoiceError):
+        resolve_voice("random", [])
+
+
 def test_server_uses_dynamic_speakers():
     # no static whitelist left in the handler path
     assert "SUPPORTED_VOICES" not in SERVER_SRC
@@ -149,6 +157,8 @@ def test_known_model_names_are_debug(model):
 
 def test_unknown_model_still_warns():
     assert model_notice_level("gpt-4o") == "warning"
+    # spec says silero-*: bare "silerofoo" is not a silero alias
+    assert model_notice_level("silerofoo") == "warning"
 
 
 def test_absent_model_is_silent():

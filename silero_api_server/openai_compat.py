@@ -18,10 +18,9 @@ PCM_CONTENT_TYPE = "audio/pcm"
 DEFAULT_VOICE = "baya"
 RANDOM_VOICE = "random"
 
-# Fallback listing for errors only when the model exposes no speakers;
-# real validation uses the dynamic speakers set of the loaded model
-# (the model can be switched at runtime via POST /tts/model).
-FALLBACK_VOICES = ("aidar", "baya", "eugene", "kseniya", "xenia")
+# Voice validation runs against the dynamic speakers set of the loaded
+# model (it can be switched at runtime via POST /tts/model); an empty set
+# is an explicit 400, not a silent fallback.
 
 
 class UnknownVoiceError(ValueError):
@@ -39,7 +38,13 @@ def resolve_voice(voice: Optional[str], speakers: Sequence[str]) -> str:
                      work without code changes)
     - otherwise   -> UnknownVoiceError listing available voices
     """
-    available = sorted(speakers) if speakers else list(FALLBACK_VOICES)
+    if not speakers:
+        # Model not loaded/switched mid-flight: explicit 400, not a 500
+        # from generate() rejecting a fallback voice missing in the model.
+        raise UnknownVoiceError(
+            "No voices available in the loaded model"
+        )
+    available = sorted(speakers)
     requested = voice or DEFAULT_VOICE
     if requested == RANDOM_VOICE:
         return random.choice(available)
@@ -61,7 +66,7 @@ def model_notice_level(model: Optional[str]) -> Optional[str]:
     """
     if not model:
         return None
-    if model.startswith("tts-1") or model.startswith("silero"):
+    if model == "silero" or model.startswith("silero-") or model.startswith("tts-1"):
         return "debug"
     return "warning"
 
