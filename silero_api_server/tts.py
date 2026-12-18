@@ -11,6 +11,7 @@ from pydub import AudioSegment
 from pathlib import Path
 import json
 from silero_api_server.morph_utils import apply_morphology
+from silero_api_server.stress import apply_auto_stress
 
 class SileroTtsService:
     """
@@ -84,6 +85,15 @@ class SileroTtsService:
             logger.debug(f"Applying morphology ({lang_code}) to: {text}")
             text = apply_morphology(text, lang_code)
             logger.debug(f"Morphed text: {text}")
+
+        # Auto stress placement for Russian (issue #4). Words with a manual
+        # '+' marker (Silero native syntax) are passed through untouched;
+        # STRESS_LIB=off disables the feature without a rebuild.
+        if lang_code == "ru":
+            stressed_text = apply_auto_stress(text)
+            if stressed_text != text:
+                logger.debug(f"Auto-stressed text: {stressed_text}")
+                text = stressed_text
 
         # Create temp directory for output
         temp_dir = tempfile.mkdtemp()

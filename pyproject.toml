@@ -37,6 +37,10 @@ dependencies = [
   "transliterate",
 ]
 
+[project.optional-dependencies]
+stress = ["ruaccent>=1.6"]
+test = ["pytest"]
+
 [project.urls]
 "Homepage" = "https://github.com/NW15D/silero-api-server"
 "Bug Tracker" = "https://github.com/NW15D/silero-api-server/issues"

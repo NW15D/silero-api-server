@@ -149,3 +149,24 @@ curl -X POST http://localhost:8001/v1/audio/speech \
 - **PCM format**: Not supported by Silero. Will return WAV with a warning.
 - **Instructions**: Not supported by Silero. Will be ignored with a warning.
 - **OGG format**: Optimized for Telegram voice messages (mono, 24kHz, OPUS codec).
+
+## Stress Marks (Russian)
+
+v5_ru places word stress on its own, but the server adds two control layers:
+
+- **Manual syntax** — put Silero's native `+` right before the stressed vowel
+  (`зам+ок`, `за+мок`). Such words pass through unchanged and are never
+  re-stressed automatically.
+- **Auto stress** — optional [stress] extra (`pip install silero-api-server[stress]`)
+  uses `ruaccent` to disambiguate homographs in plain text. It is enabled by
+  default for Russian models; the import is lazy and failures degrade to the
+  original text with a warning.
+
+| `STRESS_LIB` | Behavior |
+|---|---|
+| `ruaccent` (default) | Auto-place stress with ruaccent, keep manual `+` marks |
+| `off` | No auto-stress; model decides (instant rollback, no rebuild) |
+
+Install with `pip install "ruaccent>=1.6"`; ruaccent downloads its ONNX models
+on first use and caches them. Set `STRESS_LIB=off` in the process
+environment of the service to turn the feature off.
