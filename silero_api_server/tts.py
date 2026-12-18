@@ -18,7 +18,12 @@ class SileroTtsService:
     """
     Generate TTS wav files using Silero
     """
-    def __init__(self, sample_path, model_id="v5_ru.pt", model_cache_size=2) -> None:
+    def __init__(self, sample_path, model_id="v5_ru.pt", model_cache_size=2, sample_rate=48000) -> None:
+        if sample_rate not in (8000, 24000, 48000):
+            raise ValueError(
+                f"sample_rate must be one of (8000, 24000, 48000), got {sample_rate}"
+            )
+        self._sample_rate = int(sample_rate)
         self.sample_text = "Удалена библиотека torchvision (так как для TTS она не требуется, а только скачивает лишние мегабайты)."
         self.sample_path = Path(sample_path)
         self.sessions_path = None
@@ -41,7 +46,6 @@ class SileroTtsService:
         if not self.sample_path.exists():
             self.sample_path.mkdir()   
 
-        self.sample_rate = 48000 
         logger.info(f"TTS Service loaded successfully")
 
         # Prevent generation failure due to too long input
@@ -52,6 +56,18 @@ class SileroTtsService:
 
         # Load model
         self.load_model(model_id)
+
+    @property
+    def sample_rate(self):
+        return self._sample_rate
+
+    @sample_rate.setter
+    def sample_rate(self, value):
+        if value not in (8000, 24000, 48000):
+            raise ValueError(
+                f"sample_rate must be one of (8000, 24000, 48000), got {value}"
+            )
+        self._sample_rate = int(value)
 
     def init_sessions_path(self, sessions_path="sessions"):
         self.sessions_path = Path(sessions_path)
