@@ -16,6 +16,7 @@ from silero_api_server.openai_compat import (
     render_pcm,
     resolve_voice,
 )
+from silero_api_server.speed import validate_speed, SPEED_RANGE_ERROR
 from loguru import logger
 from typing import Optional
 
@@ -155,8 +156,13 @@ def openai_speech(request: OpenAI_Speech_Request):
     elif model_level == "debug":
         logger.debug(f"Model '{request.model}' maps to the loaded Silero model, using default")
     
-    if request.speed and request.speed != 1.0:
-        logger.warning(f"Speed adjustment not supported by Silero, ignoring speed={request.speed}")
+    # Validate speed range (issue #2); applied later via ffmpeg atempo.
+    # Raised here (before the generation try-block) so out-of-range values
+    # return 400 instead of being swallowed into a 500.
+    try:
+        speed = validate_speed(request.speed)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=SPEED_RANGE_ERROR)
     
     if request.instructions:
         logger.debug(f"Instructions not supported by Silero, ignoring: {request.instructions}")
@@ -176,7 +182,7 @@ def openai_speech(request: OpenAI_Speech_Request):
         raise HTTPException(status_code=400, detail="Input text too long (max 4096 characters)")
     
     try:
-        audio_path = tts_service.generate(voice, text)
+        audio_path = tts_service.generate(voice, text, speed=speed)
         
         # Determine output format
         response_format = request.response_format or "mp3"

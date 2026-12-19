@@ -11,6 +11,7 @@ from pydub import AudioSegment
 from pathlib import Path
 import json
 from silero_api_server.morph_utils import apply_morphology
+from silero_api_server.speed import apply_speed
 
 class SileroTtsService:
     """
@@ -66,7 +67,7 @@ class SileroTtsService:
         self.model = torch.package.PackageImporter(self.model_file).load_pickle("tts_models", "model")
         self.model.to(self.device)
 
-    def generate(self, speaker, text, session=""):
+    def generate(self, speaker, text, session="", speed=1.0):
         import tempfile
         
         # Validate speaker
@@ -110,8 +111,12 @@ class SileroTtsService:
             # Move to temp dir for cleanup
             shutil.move(generated_path, output_path)
         
-        # Prepend 200ms silence to prevent audio clipping on playback devices
+        # Apply speed (tempo) adjustment via ffmpeg atempo to the generated
+        # speech BEFORE the 200ms silence prepend and any format conversion
+        # (issue #2). speed=1.0/None is a no-op (ffmpeg not invoked).
         audio = AudioSegment.from_wav(str(output_path))
+        audio = apply_speed(audio, speed)
+        # Prepend 200ms silence to prevent audio clipping on playback devices
         audio = AudioSegment.silent(200, frame_rate=self.sample_rate) + audio
         audio.export(str(output_path), format="wav")
 
