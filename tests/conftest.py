@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 # generate_samples(); make sure the directory exists before importing it.
 __samples_dir = ROOT / "silero_api_server" / "samples"
 __samples_dir.mkdir(exist_ok=True)
+(ROOT / "silero_api_server" / "sessions").mkdir(exist_ok=True)
 
 import silero_api_server.tts as tts_module
 
@@ -102,5 +103,8 @@ def model():
 
 
 @pytest.fixture()
-def client(model):
+def client(model, monkeypatch):
+    """Fresh TestClient with auth env reset per test."""
+    monkeypatch.delenv("SILERO_API_KEY", raising=False)
+    server.tts_service.sessions_path = None
     return TestClient(server.app)
