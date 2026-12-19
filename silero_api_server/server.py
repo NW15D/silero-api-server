@@ -2,6 +2,8 @@
 import pathlib
 import hmac
 import os
+import re
+import xml.etree.ElementTree as ET
 from fastapi import FastAPI, Response, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -165,8 +167,124 @@ def set_model(model: ModelSelection, request: Request):
         logger.error(e)
         raise HTTPException(status_code=400, detail=f"Failed to load model: {e}")
 
-# Voice validation is dynamic against the loaded model's speakers
-# (issue #3) — see openai_compat.resolve_voice; no static whitelist here.
+# SSML support (issue #1)
+SSML_TAGS = {"speak", "p", "s", "break", "prosody"}
+SSML_AUTOWRAP_TAGS = {"break", "prosody"}
+SSML_MAX_BREAK_MS = 5000
+MAX_INPUT_CHARS = 4096
+# Upper bound on raw SSML payload (with markup) checked before any parsing,
+# so malformed multi-kilobyte payloads cannot burn CPU in the parser.
+SSML_MAX_RAW_CHARS = MAX_INPUT_CHARS * 8
+# XML namespace prefix is fixed by the spec and survives ElementTree parsing.
+_XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace"
+_SSML_SPEAK_ROOT_RE = re.compile(r"^<speak(?=[\s/>])")
+# Single quantifier around the optional '/' keeps the scan linear on inputs
+# like '<' + ' ' * N (the old '<\s*/?\s*' backtracked quadratically).
+_SSML_AUTOWRAP_RE = re.compile(r"<\s*/?(?:break|prosody)(?=[\s/>])", re.I)
+_BREAK_TIME_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(ms|s)?$")
+
+
+def _strip_tags(text: str) -> str:
+    # [^<>]* cannot cross a tag boundary: linear in input size (no ReDoS on
+    # long runs of '<' without '>').
+    return re.sub(r"<[^<>]*>", "", text)
+
+
+def _local_tag_name(tag) -> str:
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def prepare_text(raw: str):
+    """Decide whether raw input is SSML and return (mode, prepared_text).
+
+    SSML mode is selected when the text (after lstrip) starts with <speak,
+    or when it uses pause/intonation markup (<break>/<prosody>) without a
+    root element - then it is auto-wrapped into <speak>...</speak>.
+    Anything else is plain text with tags stripped (legacy behavior).
+    """
+    # Shared raw cap for BOTH ssml and plain paths, checked before any regex
+    # so oversized payloads never reach pattern matching or the XML parser.
+    if len(raw) > SSML_MAX_RAW_CHARS:
+        raise HTTPException(status_code=400, detail="Input text too long")
+
+    if _SSML_SPEAK_ROOT_RE.match(raw.lstrip()):
+        return "ssml", raw.strip()
+
+    if _SSML_AUTOWRAP_RE.search(raw):
+        return "ssml", f"<speak>{raw.strip()}</speak>"
+
+    return "plain", _strip_tags(raw)
+
+
+def validate_ssml(ssml: str) -> None:
+    """Validate SSML markup with an XML parser: whitelist and break duration."""
+    if len(ssml) > SSML_MAX_RAW_CHARS:
+        raise HTTPException(status_code=400, detail="Input text too long")
+    try:
+        root = ET.fromstring(ssml)
+    except ET.ParseError:
+        raise HTTPException(status_code=400, detail="invalid SSML markup")
+
+    total_ms = 0
+    for elem in root.iter():
+        raw_tag = elem.tag
+        if not isinstance(raw_tag, str):
+            # comments / processing instructions have callable tags
+            continue
+        if raw_tag.startswith("{"):
+            # Clark notation ({urn:x}prosody): the original prefix is lost,
+            # so such markup cannot be re-serialized into valid chunks.
+            local = _local_tag_name(raw_tag)
+            raise HTTPException(
+                status_code=400,
+                detail=f"SSML namespaces are not supported: <{local}>",
+            )
+        for attr_key in elem.attrib:
+            if isinstance(attr_key, str) and attr_key.startswith("{"):
+                ns, _, attr_local = attr_key[1:].partition("}")
+                if ns != _XML_NAMESPACE:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"SSML namespaces are not supported: {attr_local}",
+                    )
+        name = _local_tag_name(raw_tag)
+        if not name:
+            continue
+        if name not in SSML_TAGS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SSML tag <{name}> is not supported. Allowed: {', '.join(sorted(SSML_TAGS))}",
+            )
+        if name == "break":
+            time_value = None
+            for attr_key, attr_val in elem.attrib.items():
+                if _local_tag_name(attr_key) == "time":
+                    time_value = attr_val
+            if time_value is None:
+                continue
+            raw_time = time_value.strip().lower()
+            unit_match = _BREAK_TIME_RE.match(raw_time)
+            if not unit_match:
+                raise HTTPException(status_code=400, detail=f"Invalid break time: '{raw_time}'")
+            value = float(unit_match.group(1))
+            unit = unit_match.group(2)
+            if unit == "ms":
+                total_ms += value
+            elif unit == "s":
+                total_ms += value * 1000
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid break time: '{raw_time}' (use s or ms)",
+                )
+
+    if total_ms > SSML_MAX_BREAK_MS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Total break time {int(total_ms)}ms exceeds {SSML_MAX_BREAK_MS}ms",
+        )
 
 # MIME type mapping for audio formats
 AUDIO_MIME_TYPES = {
@@ -214,18 +332,32 @@ def openai_speech(request: OpenAI_Speech_Request):
         logger.debug("API key not required for local Silero server, ignoring")
     
     # Clean ellipses
-    text = request.input.replace("*","")
-    
-    # Strip SSML tags if present
-    import re
-    text = re.sub(r'<[^>]+>', '', text)
-    
-    # Validate input length (prevent DoS) - OpenAI limit is 4096
-    if len(text) > 4096:
+    raw_text = request.input.replace("*", "")
+
+    mode, text = prepare_text(raw_text)
+    is_ssml = mode == "ssml"
+
+    if is_ssml:
+        validate_ssml(text)
+        bare_text = _strip_tags(text)
+    else:
+        bare_text = text
+
+    # Validate input length (prevent DoS) - OpenAI limit is 4096, counted on
+    # bare text without SSML tags
+    if len(bare_text) > MAX_INPUT_CHARS:
         raise HTTPException(status_code=400, detail="Input text too long (max 4096 characters)")
-    
+
     try:
-        audio_path = tts_service.generate(voice, text, speed=speed)
+        if is_ssml:
+            try:
+                audio_path = tts_service.generate(voice, text, ssml=True, speed=speed)
+            except ValueError as e:
+                if "use <s> sentences" in str(e):
+                    raise HTTPException(status_code=400, detail=str(e))
+                raise
+        else:
+            audio_path = tts_service.generate(voice, text, speed=speed)
         
         # Determine output format
         response_format = request.response_format or "mp3"
@@ -298,6 +430,8 @@ def openai_speech(request: OpenAI_Speech_Request):
             headers={"Content-Disposition": f"attachment; filename=speech.{response_format}"}
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(e)
         raise HTTPException(status_code=500, detail=f"Generation failed: {e}")

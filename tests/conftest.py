@@ -1,93 +1,115 @@
-"""Test fixtures for silero-api-server unit tests.
-
-Heavy runtime deps (torch/torchaudio/model download) are stubbed BEFORE
-`silero_api_server.server` is imported, so unit tests run without CUDA,
-model weights or network. See tasks/silero-issues-gpro-review-2026-12-18.md (T0).
-"""
+import os
+import pathlib
+import struct
 import sys
-import types
-import wave
 import tempfile
-from pathlib import Path
+import wave
 
 import pytest
 
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-def _make_fake_tts_module() -> types.ModuleType:
-    mod = types.ModuleType("silero_api_server.tts")
+# server.py mounts the package "samples" directory and, when empty, calls
+# generate_samples(); make sure the directory exists before importing it.
+__samples_dir = ROOT / "silero_api_server" / "samples"
+__samples_dir.mkdir(exist_ok=True)
+(ROOT / "silero_api_server" / "sessions").mkdir(exist_ok=True)
 
-    class SileroTtsService:
-        """Fake service mimicking the real contract used by server.py."""
-
-        def __init__(self, sample_path, model_id="v5_ru.pt") -> None:
-            self.sample_path = Path(sample_path)
-            self.sessions_path = None
-            self.current_model = model_id
-            self.sample_rate = 48000
-            self.max_char_length = 600
-            self.langs = {"v5_ru.pt": {}}
-            self.sample_text = ""
-            self.load_model_calls = []
-
-        # --- server.py entry points -------------------------------------
-        def get_speakers(self):
-            return ["aidar", "baya", "kseniya", "xenia"]
-
-        def update_sample_text(self, text):
-            self.sample_text = text or ""
-
-        def generate_samples(self):
-            return None
-
-        def init_sessions_path(self, sessions_path="sessions"):
-            # Intentionally does NOT validate here: validation lives in the
-            # /tts/session endpoint (issue #10 / A6.2).
-            self.sessions_path = Path(sessions_path) if sessions_path else None
-
-        def load_model(self, model_id):
-            self.load_model_calls.append(model_id)
-            self.current_model = model_id
-
-        def generate(self, speaker, text, session=None):
-            # Write a tiny real wav so FileResponse works.
-            path = Path(tempfile.gettempdir()) / f"fake-tts-{abs(hash((speaker, text))) % (10**9)}.wav"
-            with wave.open(str(path), "wb") as wav:
-                wav.setnchannels(1)
-                wav.setsampwidth(2)
-                wav.setframerate(48000)
-                wav.writeframes(b"\x00\x00" * 480)
-            return path
-
-    mod.SileroTtsService = SileroTtsService
-    return mod
+import silero_api_server.tts as tts_module
 
 
-def _install_stubs():
-    for name, attrs in (
-        ("torch", {"device": lambda *a, **k: "cpu", "set_num_threads": lambda n: None,
-                    "cuda": types.SimpleNamespace(is_available=lambda: False)}),
-        ("torchaudio", {"set_audio_backend": lambda name: None}),
-    ):
-        if name not in sys.modules:
-            try:
-                __import__(name)
-            except ImportError:
-                mod = types.ModuleType(name)
-                for k, v in attrs.items():
-                    setattr(mod, k, v)
-                sys.modules[name] = mod
-    if "silero_api_server.tts" not in sys.modules:
-        sys.modules["silero_api_server.tts"] = _make_fake_tts_module()
+class FakeModel:
+    """Minimal stand-in for the Silero TTS model (no torch package load)."""
+
+    def __init__(self, speakers=("baya", "xenia", "eugene")):
+        self.speakers = list(speakers)
+        self.save_wav_calls = []
+        self.apply_tts_calls = []
+
+    def reset(self):
+        self.save_wav_calls.clear()
+        self.apply_tts_calls.clear()
+
+    @staticmethod
+    def _write_wav(path, sample_rate=48000, n_frames=240):
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sample_rate)
+            w.writeframes(struct.pack("<" + "h" * n_frames, *([0] * n_frames)))
+
+    def save_wav(self, text=None, ssml_text=None, speaker="xenia",
+                 audio_path="", sample_rate=48000):
+        self.save_wav_calls.append({
+            "text": text,
+            "ssml_text": ssml_text,
+            "speaker": speaker,
+            "audio_path": audio_path,
+            "sample_rate": sample_rate,
+        })
+        self.apply_tts(text=text, ssml_text=ssml_text, speaker=speaker,
+                       sample_rate=sample_rate)
+        if not audio_path:
+            fd, path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            audio_path = path
+        self._write_wav(audio_path, sample_rate)
+        return audio_path
+
+    def apply_tts(self, text=None, ssml_text=None, speaker="xenia",
+                  sample_rate=48000, **kwargs):
+        self.apply_tts_calls.append({
+            "text": text,
+            "ssml_text": ssml_text,
+            "speaker": speaker,
+            "sample_rate": sample_rate,
+        })
+        return None
 
 
-_install_stubs()
+class TestSileroTtsService(tts_module.SileroTtsService):
+    """SileroTtsService without the heavyweight __init__ (no torch load)."""
 
+    def __init__(self, sample_path=None, model_id="v5_ru.pt"):
+        self.sample_text = "test"
+        self.sample_path = pathlib.Path(sample_path or (ROOT / "silero_api_server" / "samples"))
+        self.sessions_path = None
+        self.current_model = model_id
+        self.device = None
+        self.sample_rate = 48000
+        self.max_char_length = 600
+        self.langs = {"v5_ru.pt": "https://example.invalid/v5_ru.pt"}
+        self.model = FakeModel()
+
+    def generate_samples(self):
+        pass
+
+    def load_model(self, model_id="v5_ru.pt"):
+        # No real model load/download in unit tests: keep FakeModel.
+        if model_id not in self.langs:
+            raise Exception(f"{model_id} not in {list(self.langs.keys())}")
+        self.current_model = model_id
+
+
+# Patch the class before server.py imports it and instantiates the module-level
+# tts_service.
+tts_module.SileroTtsService = TestSileroTtsService
+
+import silero_api_server.server as server  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-from silero_api_server import server  # noqa: E402
 
 
 @pytest.fixture()
-def client(monkeypatch):
+def model():
+    m = server.tts_service.model
+    m.reset()
+    return m
+
+
+@pytest.fixture()
+def client(model, monkeypatch):
     """Fresh TestClient with auth env reset per test."""
     monkeypatch.delenv("SILERO_API_KEY", raising=False)
     server.tts_service.sessions_path = None
