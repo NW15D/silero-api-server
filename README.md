@@ -1,5 +1,11 @@
 # API Server and Wyoming (Home Assistant) to run Silero TTS on CUDA or CPU
-Fast as real on GPU , only 550MB VRAM required
+
+Fast as real on GPU, only ~550MB VRAM required.
+
+**Features:** OpenAI-compatible `/v1/audio/speech` endpoint · Wyoming protocol for Home Assistant · SSML support (`<speak>`, `<break/>`) · speed control (ffmpeg atempo) · Russian auto-stress via [ruaccent](https://pypi.org/project/ruaccent/) with manual `+` override · ru/uk morphology (numerals, Latin→Cyrillic) · formats: mp3/opus/aac/flac/wav/ogg/pcm.
+
+See [CHANGELOG.md](CHANGELOG.md) for recent changes.
+
 *** Для русского и украинского языка используется морфинг числительных и конвертация латинницы в кирилицу. Для украинского не тестировалось
 
 
@@ -149,6 +155,24 @@ curl -X POST http://localhost:8001/v1/audio/speech \
 - **PCM format**: Not supported by Silero. Will return WAV with a warning.
 - **Instructions**: Not supported by Silero. Will be ignored with a warning.
 - **OGG format**: Optimized for Telegram voice messages (mono, 24kHz, OPUS codec).
+
+## SSML Support
+
+Input wrapped in `<speak>` is treated as SSML and passed through the SSML path:
+
+```bash
+curl -X POST http://localhost:8001/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input": "<speak>Pause here<break time=\"500ms\"/>then continue.</speak>",
+    "voice": "baya",
+    "response_format": "wav"
+  }' \
+  --output output.wav
+```
+
+- `<break time="..."/>` inserts pauses; plain HTML tags in non-SSML text are stripped instead of causing errors.
+- SSML input bypasses morphology and auto-stress; use manual `+` marks inside SSML if needed.
 
 ## Stress Marks (Russian)
 
