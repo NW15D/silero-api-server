@@ -76,7 +76,7 @@ The server provides an OpenAI-compatible speech endpoint at `/v1/audio/speech`.
 | `voice` | string | Voice to use: `aidar`, `baya`, `kseniya`, `xenia` | Default: `baya` |
 | `response_format` | string | Output format: `mp3`, `opus`, `aac`, `flac`, `wav`, `ogg` | Default: `mp3` |
 | `model` | string | TTS model (e.g., `tts-1`) | Ignored with warning |
-| `speed` | float | Speech speed (0.25-4.0) | Ignored with warning |
+| `speed` | float | Speech tempo 0.5–2.0 (ffmpeg atempo, pitch preserved) | Default: `1.0`; out of range → 400 |
 | `instructions` | string | Voice instructions | Ignored with warning |
 
 ## Examples
@@ -144,7 +144,7 @@ curl -X POST http://localhost:8001/v1/audio/speech \
 ```
 
 ## Notes
-- **Speed adjustment**: Silero TTS does not support speed control. The `speed` parameter is accepted but ignored with a warning.
+- **Speed adjustment**: Supported via ffmpeg `atempo` (exact tempo factor, pitch preserved). The `speed` parameter must be between 0.5 and 2.0; out-of-range values return 400. `speed=1.0` (or omitted) leaves audio untouched.
 - **Model selection**: Silero uses its own models. The `model` parameter is accepted but ignored with a warning.
 - **PCM format**: Not supported by Silero. Will return WAV with a warning.
 - **Instructions**: Not supported by Silero. Will be ignored with a warning.
