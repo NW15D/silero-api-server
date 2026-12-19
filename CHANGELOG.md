@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.0 (2026-12-19)
+
+Version bump for the December merge wave (MR !1-!8): auto-stress, SSML passthrough, speed control, OpenAI-compatible endpoint, security hardening, refactor, CHANGELOG and README refresh. See entries below and the 2026-12-19 section for details.
+
 ## 2026-12-19 — merge wave (MR !1–!6, main HEAD 6f96646)
 
 ### Added
