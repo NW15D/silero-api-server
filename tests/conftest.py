@@ -86,6 +86,12 @@ class TestSileroTtsService(tts_module.SileroTtsService):
     def generate_samples(self):
         pass
 
+    def load_model(self, model_id="v5_ru.pt"):
+        # No real model load/download in unit tests: keep FakeModel.
+        if model_id not in self.langs:
+            raise Exception(f"{model_id} not in {list(self.langs.keys())}")
+        self.current_model = model_id
+
 
 # Patch the class before server.py imports it and instantiates the module-level
 # tts_service.
