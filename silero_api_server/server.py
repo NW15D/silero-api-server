@@ -1,5 +1,6 @@
 
 import pathlib
+import hmac
 import os
 from fastapi import FastAPI, Response, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -38,13 +39,37 @@ if len(list(SAMPLE_PATH.iterdir())) == 0:
 app.mount(f"/samples",StaticFiles(directory=module_path.joinpath(SAMPLE_PATH)),name='samples')
 origins = ["*"]
 
+# Security (issue #10): wildcard origins must not carry credentials.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _require_api_key(request: Request) -> None:
+    """Optional bearer auth (issue #10 / A6.1).
+
+    If SILERO_API_KEY env is set, mutating endpoints require
+    'Authorization: Bearer <key>'. If the env is unset, behavior is unchanged
+    (backward compatibility for existing clients, e.g. kite-dub/HA).
+    """
+    api_key = os.environ.get("SILERO_API_KEY")
+    if not api_key:
+        return
+    auth = request.headers.get("Authorization", "")
+    scheme, _, token = auth.partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        token.encode("utf-8"), api_key.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Missing or invalid API key")
+
+
+def _sessions_root() -> pathlib.Path:
+    """Containment root for /tts/session paths (issue #10 / A6.2)."""
+    return pathlib.Path(tts_service.sessions_path or "sessions").resolve()
 
 class Voice(BaseModel):
     speaker: str
@@ -81,9 +106,12 @@ def speakers(request: Request):
     return voices
 
 @app.post("/tts/generate")
-def generate(voice: Voice):
+def generate(voice: Voice, request: Request):
     # Clean elipses
     voice.text = voice.text.replace("*","")
+    # Prevent DoS via overly long input (issue #10 / A6.3)
+    if len(voice.text) > 4096:
+        raise HTTPException(status_code=400, detail="Input text too long (max 4096 characters)")
     try:
         if voice.session:
             audio = tts_service.generate(voice.speaker, voice.text, voice.session)
@@ -99,22 +127,37 @@ def play_sample(speaker: str):
     return FileResponse(f"{SAMPLE_PATH}/{speaker}.wav",status_code=200)
 
 @app.post("/tts/generate-samples")
-def generate_samples(sample_text: Optional[str] = ""):
+def generate_samples(sample_text: Optional[str] = "", request: Request = None):
+    _require_api_key(request)
     tts_service.update_sample_text(sample_text)
     tts_service.generate_samples()
     return Response("Generated samples",status_code=200)
 
 @app.post("/tts/session")
-def init_session(sessionPayload: SessionPayload):
-    tts_service.init_sessions_path(sessionPayload.path)
-    return Response(f"Session path created at {sessionPayload.path}")
+def init_session(sessionPayload: SessionPayload, request: Request):
+    _require_api_key(request)
+    path = sessionPayload.path
+    if path:
+        # Resolve and confine to the sessions root (issue #10 / A6.2):
+        # traversal ("../") and absolute paths outside the root are rejected.
+        root = _sessions_root()
+        target = (root / path).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            logger.warning(f"Rejected out-of-root session path: {path!r}")
+            raise HTTPException(status_code=400, detail="Session path outside sessions root")
+        path = str(target)
+    tts_service.init_sessions_path(path)
+    return Response(f"Session path created at {path}")
 
 @app.get("/tts/model")
 def get_models():
     return JSONResponse(list(tts_service.langs.keys()),status_code=200)
 
 @app.post("/tts/model")
-def set_model(model: ModelSelection):
+def set_model(model: ModelSelection, request: Request):
+    _require_api_key(request)
     try:
         tts_service.load_model(model.id)
         return Response(status_code=200)
