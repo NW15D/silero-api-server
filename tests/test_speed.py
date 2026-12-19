@@ -135,5 +135,5 @@ def test_speed_applied_before_silence_prepend():
 
 def test_tts_generate_accepts_speed_with_default():
     src = (REPO_ROOT / "silero_api_server" / "tts.py").read_text(encoding="utf-8")
-    m = re.search(r"def generate\(self, speaker, text, session=\"\", speed=1\.0\)", src)
+    m = re.search(r"def generate\(self, speaker, text, session=\"\",(?: ssml=False,)? speed=1\.0\)", src)
     assert m, "generate() must take speed with identity default (unchanged default behavior)"
