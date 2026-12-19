@@ -37,6 +37,16 @@ dependencies = [
   "transliterate",
 ]
 
+[project.optional-dependencies]
+dev = [
+  "pytest",
+  "httpx",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
 [project.urls]
 "Homepage" = "https://github.com/NW15D/silero-api-server"
 "Bug Tracker" = "https://github.com/NW15D/silero-api-server/issues"

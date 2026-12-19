@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from pydub import AudioSegment
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 from silero_api_server import speed as speed_mod  # noqa: E402
