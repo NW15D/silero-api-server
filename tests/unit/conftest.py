@@ -150,6 +150,7 @@ def service(tmp_path, monkeypatch, no_network):
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
+    monkeypatch.delenv("SILERO_API_KEY", raising=False)
     """TestClient for silero_api_server.server built on the torch stubs.
 
     The module-level SileroTtsService reads langs.json / potentially triggers
@@ -182,6 +183,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     server_mod = importlib.import_module("silero_api_server.server")
     os.chdir(cwd_before)
+    globals()["server"] = server_mod
 
     from fastapi.testclient import TestClient
 

@@ -1,6 +1,9 @@
 
 import pathlib
+import hmac
 import os
+import re
+import xml.etree.ElementTree as ET
 from fastapi import FastAPI, Response, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -9,6 +12,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel
 import uvicorn
 from silero_api_server.tts import SileroTtsService
+from silero_api_server.speed import validate_speed, SPEED_RANGE_ERROR
 from loguru import logger
 from typing import Optional
 
@@ -30,13 +34,37 @@ if len(list(SAMPLE_PATH.iterdir())) == 0:
 app.mount(f"/samples",StaticFiles(directory=module_path.joinpath(SAMPLE_PATH)),name='samples')
 origins = ["*"]
 
+# Security (issue #10): wildcard origins must not carry credentials.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _require_api_key(request: Request) -> None:
+    """Optional bearer auth (issue #10 / A6.1).
+
+    If SILERO_API_KEY env is set, mutating endpoints require
+    'Authorization: Bearer <key>'. If the env is unset, behavior is unchanged
+    (backward compatibility for existing clients, e.g. kite-dub/HA).
+    """
+    api_key = os.environ.get("SILERO_API_KEY")
+    if not api_key:
+        return
+    auth = request.headers.get("Authorization", "")
+    scheme, _, token = auth.partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        token.encode("utf-8"), api_key.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Missing or invalid API key")
+
+
+def _sessions_root() -> pathlib.Path:
+    """Containment root for /tts/session paths (issue #10 / A6.2)."""
+    return pathlib.Path(tts_service.sessions_path or "sessions").resolve()
 
 class Voice(BaseModel):
     speaker: str
@@ -73,9 +101,12 @@ def speakers(request: Request):
     return voices
 
 @app.post("/tts/generate")
-def generate(voice: Voice):
+def generate(voice: Voice, request: Request):
     # Clean elipses
     voice.text = voice.text.replace("*","")
+    # Prevent DoS via overly long input (issue #10 / A6.3)
+    if len(voice.text) > 4096:
+        raise HTTPException(status_code=400, detail="Input text too long (max 4096 characters)")
     try:
         if voice.session:
             audio = tts_service.generate(voice.speaker, voice.text, voice.session)
@@ -94,28 +125,163 @@ def play_sample(speaker: str):
     return FileResponse(f"{SAMPLE_PATH}/{speaker}.wav",status_code=200)
 
 @app.post("/tts/generate-samples")
-def generate_samples(sample_text: Optional[str] = ""):
+def generate_samples(sample_text: Optional[str] = "", request: Request = None):
+    _require_api_key(request)
     tts_service.update_sample_text(sample_text)
     tts_service.generate_samples()
     return Response("Generated samples",status_code=200)
 
 @app.post("/tts/session")
-def init_session(sessionPayload: SessionPayload):
-    tts_service.init_sessions_path(sessionPayload.path)
-    return Response(f"Session path created at {sessionPayload.path}")
+def init_session(sessionPayload: SessionPayload, request: Request):
+    _require_api_key(request)
+    path = sessionPayload.path
+    if path:
+        # Resolve and confine to the sessions root (issue #10 / A6.2):
+        # traversal ("../") and absolute paths outside the root are rejected.
+        root = _sessions_root()
+        target = (root / path).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            logger.warning(f"Rejected out-of-root session path: {path!r}")
+            raise HTTPException(status_code=400, detail="Session path outside sessions root")
+        path = str(target)
+    tts_service.init_sessions_path(path)
+    return Response(f"Session path created at {path}")
 
 @app.get("/tts/model")
 def get_models():
     return JSONResponse(list(tts_service.langs.keys()),status_code=200)
 
 @app.post("/tts/model")
-def set_model(model: ModelSelection):
+def set_model(model: ModelSelection, request: Request):
+    _require_api_key(request)
     try:
         tts_service.load_model(model.id)
         return Response(status_code=200)
     except Exception as e:
         logger.error(e)
         raise HTTPException(status_code=400, detail=f"Failed to load model: {e}")
+
+# SSML support (issue #1)
+SSML_TAGS = {"speak", "p", "s", "break", "prosody"}
+SSML_AUTOWRAP_TAGS = {"break", "prosody"}
+SSML_MAX_BREAK_MS = 5000
+MAX_INPUT_CHARS = 4096
+# Upper bound on raw SSML payload (with markup) checked before any parsing,
+# so malformed multi-kilobyte payloads cannot burn CPU in the parser.
+SSML_MAX_RAW_CHARS = MAX_INPUT_CHARS * 8
+# XML namespace prefix is fixed by the spec and survives ElementTree parsing.
+_XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace"
+_SSML_SPEAK_ROOT_RE = re.compile(r"^<speak(?=[\s/>])")
+# Single quantifier around the optional '/' keeps the scan linear on inputs
+# like '<' + ' ' * N (the old '<\s*/?\s*' backtracked quadratically).
+_SSML_AUTOWRAP_RE = re.compile(r"<\s*/?(?:break|prosody)(?=[\s/>])", re.I)
+_BREAK_TIME_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(ms|s)?$")
+
+
+def _strip_tags(text: str) -> str:
+    # [^<>]* cannot cross a tag boundary: linear in input size (no ReDoS on
+    # long runs of '<' without '>').
+    return re.sub(r"<[^<>]*>", "", text)
+
+
+def _local_tag_name(tag) -> str:
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def prepare_text(raw: str):
+    """Decide whether raw input is SSML and return (mode, prepared_text).
+
+    SSML mode is selected when the text (after lstrip) starts with <speak,
+    or when it uses pause/intonation markup (<break>/<prosody>) without a
+    root element - then it is auto-wrapped into <speak>...</speak>.
+    Anything else is plain text with tags stripped (legacy behavior).
+    """
+    # Shared raw cap for BOTH ssml and plain paths, checked before any regex
+    # so oversized payloads never reach pattern matching or the XML parser.
+    if len(raw) > SSML_MAX_RAW_CHARS:
+        raise HTTPException(status_code=400, detail="Input text too long")
+
+    if _SSML_SPEAK_ROOT_RE.match(raw.lstrip()):
+        return "ssml", raw.strip()
+
+    if _SSML_AUTOWRAP_RE.search(raw):
+        return "ssml", f"<speak>{raw.strip()}</speak>"
+
+    return "plain", _strip_tags(raw)
+
+
+def validate_ssml(ssml: str) -> None:
+    """Validate SSML markup with an XML parser: whitelist and break duration."""
+    if len(ssml) > SSML_MAX_RAW_CHARS:
+        raise HTTPException(status_code=400, detail="Input text too long")
+    try:
+        root = ET.fromstring(ssml)
+    except ET.ParseError:
+        raise HTTPException(status_code=400, detail="invalid SSML markup")
+
+    total_ms = 0
+    for elem in root.iter():
+        raw_tag = elem.tag
+        if not isinstance(raw_tag, str):
+            # comments / processing instructions have callable tags
+            continue
+        if raw_tag.startswith("{"):
+            # Clark notation ({urn:x}prosody): the original prefix is lost,
+            # so such markup cannot be re-serialized into valid chunks.
+            local = _local_tag_name(raw_tag)
+            raise HTTPException(
+                status_code=400,
+                detail=f"SSML namespaces are not supported: <{local}>",
+            )
+        for attr_key in elem.attrib:
+            if isinstance(attr_key, str) and attr_key.startswith("{"):
+                ns, _, attr_local = attr_key[1:].partition("}")
+                if ns != _XML_NAMESPACE:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"SSML namespaces are not supported: {attr_local}",
+                    )
+        name = _local_tag_name(raw_tag)
+        if not name:
+            continue
+        if name not in SSML_TAGS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"SSML tag <{name}> is not supported. Allowed: {', '.join(sorted(SSML_TAGS))}",
+            )
+        if name == "break":
+            time_value = None
+            for attr_key, attr_val in elem.attrib.items():
+                if _local_tag_name(attr_key) == "time":
+                    time_value = attr_val
+            if time_value is None:
+                continue
+            raw_time = time_value.strip().lower()
+            unit_match = _BREAK_TIME_RE.match(raw_time)
+            if not unit_match:
+                raise HTTPException(status_code=400, detail=f"Invalid break time: '{raw_time}'")
+            value = float(unit_match.group(1))
+            unit = unit_match.group(2)
+            if unit == "ms":
+                total_ms += value
+            elif unit == "s":
+                total_ms += value * 1000
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid break time: '{raw_time}' (use s or ms)",
+                )
+
+    if total_ms > SSML_MAX_BREAK_MS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Total break time {int(total_ms)}ms exceeds {SSML_MAX_BREAK_MS}ms",
+        )
+
 
 # Supported voices for OpenAI API
 SUPPORTED_VOICES = {"aidar", "baya", "kseniya", "xenia"}
@@ -145,8 +311,13 @@ def openai_speech(request: OpenAI_Speech_Request):
     if request.model and request.model not in ["tts-1", "tts-1-hd"]:
         logger.warning(f"Model '{request.model}' not supported by Silero, using default")
     
-    if request.speed and request.speed != 1.0:
-        logger.warning(f"Speed adjustment not supported by Silero, ignoring speed={request.speed}")
+    # Validate speed range (issue #2); applied later via ffmpeg atempo.
+    # Raised here (before the generation try-block) so out-of-range values
+    # return 400 instead of being swallowed into a 500.
+    try:
+        speed = validate_speed(request.speed)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=SPEED_RANGE_ERROR)
     
     if request.instructions:
         logger.warning(f"Instructions not supported by Silero, ignoring: {request.instructions}")
@@ -155,18 +326,32 @@ def openai_speech(request: OpenAI_Speech_Request):
         logger.warning(f"API key not required for local Silero server, ignoring")
     
     # Clean ellipses
-    text = request.input.replace("*","")
-    
-    # Strip SSML tags if present
-    import re
-    text = re.sub(r'<[^>]+>', '', text)
-    
-    # Validate input length (prevent DoS) - OpenAI limit is 4096
-    if len(text) > 4096:
+    raw_text = request.input.replace("*", "")
+
+    mode, text = prepare_text(raw_text)
+    is_ssml = mode == "ssml"
+
+    if is_ssml:
+        validate_ssml(text)
+        bare_text = _strip_tags(text)
+    else:
+        bare_text = text
+
+    # Validate input length (prevent DoS) - OpenAI limit is 4096, counted on
+    # bare text without SSML tags
+    if len(bare_text) > MAX_INPUT_CHARS:
         raise HTTPException(status_code=400, detail="Input text too long (max 4096 characters)")
-    
+
     try:
-        audio_path = tts_service.generate(voice, text)
+        if is_ssml:
+            try:
+                audio_path = tts_service.generate(voice, text, ssml=True, speed=speed)
+            except ValueError as e:
+                if "use <s> sentences" in str(e):
+                    raise HTTPException(status_code=400, detail=str(e))
+                raise
+        else:
+            audio_path = tts_service.generate(voice, text, speed=speed)
         
         # Determine output format
         response_format = request.response_format or "mp3"
@@ -229,6 +414,8 @@ def openai_speech(request: OpenAI_Speech_Request):
             headers={"Content-Disposition": f"attachment; filename=speech.{response_format}"}
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(e)
         raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
