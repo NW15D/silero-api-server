@@ -38,6 +38,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+stress = ["ruaccent>=1.6"]
+test = ["pytest"]
 dev = [
   "pytest",
   "httpx",
