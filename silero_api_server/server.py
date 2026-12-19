@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
 from silero_api_server.tts import SileroTtsService
+from silero_api_server.speed import validate_speed, SPEED_RANGE_ERROR
 from loguru import logger
 from typing import Optional
 
@@ -263,8 +264,13 @@ def openai_speech(request: OpenAI_Speech_Request):
     if request.model and request.model not in ["tts-1", "tts-1-hd"]:
         logger.warning(f"Model '{request.model}' not supported by Silero, using default")
     
-    if request.speed and request.speed != 1.0:
-        logger.warning(f"Speed adjustment not supported by Silero, ignoring speed={request.speed}")
+    # Validate speed range (issue #2); applied later via ffmpeg atempo.
+    # Raised here (before the generation try-block) so out-of-range values
+    # return 400 instead of being swallowed into a 500.
+    try:
+        speed = validate_speed(request.speed)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=SPEED_RANGE_ERROR)
     
     if request.instructions:
         logger.warning(f"Instructions not supported by Silero, ignoring: {request.instructions}")
@@ -292,13 +298,13 @@ def openai_speech(request: OpenAI_Speech_Request):
     try:
         if is_ssml:
             try:
-                audio_path = tts_service.generate(voice, text, ssml=True)
+                audio_path = tts_service.generate(voice, text, ssml=True, speed=speed)
             except ValueError as e:
                 if "use <s> sentences" in str(e):
                     raise HTTPException(status_code=400, detail=str(e))
                 raise
         else:
-            audio_path = tts_service.generate(voice, text)
+            audio_path = tts_service.generate(voice, text, speed=speed)
         
         # Determine output format
         response_format = request.response_format or "mp3"
